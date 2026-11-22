@@ -18,9 +18,12 @@ export interface Assignment {
   id: string;
   title: string;
   subjectId: string;
+  targetClass?: string; // e.g. "ม.1", "ม.4", "ม.5"
+  targetRoom?: string; // e.g. "1", "2", "ALL"
   maxScore: number;
   materialUrl?: string;
   dueDate: string; // ISO string e.g. "2026-10-30T23:59"
+  createdAt?: any;
 }
 
 export interface AttachmentItem {
@@ -43,6 +46,7 @@ export interface Submission {
   isLate: boolean;
   // Firebase Integration fields
   firebaseDocId?: string;
+  title?: string;
   filePath?: string;
   fileUrl?: string;
   storageDeleted?: boolean;

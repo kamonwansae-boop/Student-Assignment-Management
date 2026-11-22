@@ -27,25 +27,34 @@ export const INITIAL_ASSIGNMENTS: Assignment[] = [
     id: 'ASN01',
     title: 'ใบงานเรื่องเซลล์และโครงสร้างพืช',
     subjectId: 'SUB01',
+    targetClass: 'ม.4',
+    targetRoom: '2',
     maxScore: 10,
     materialUrl: 'https://example.com/docs/cells.pdf',
     dueDate: '2026-11-20T23:59',
+    createdAt: '2026-11-01T09:00:00.000Z',
   },
   {
     id: 'ASN02',
     title: 'การแก้สมการเชิงเส้นตัวแปรเดียว',
     subjectId: 'SUB02',
+    targetClass: 'ม.1',
+    targetRoom: '1',
     maxScore: 20,
     materialUrl: '',
     dueDate: '2026-11-15T16:00',
+    createdAt: '2026-11-02T09:00:00.000Z',
   },
   {
     id: 'ASN03',
     title: 'บันทึกคลิปแนะนำตนเองภาษาอังกฤษ 1 นาที',
     subjectId: 'SUB03',
+    targetClass: 'ม.5',
+    targetRoom: 'ALL',
     maxScore: 15,
     materialUrl: 'https://example.com/docs/intro-guidelines.pdf',
     dueDate: '2026-11-25T18:00',
+    createdAt: '2026-11-03T09:00:00.000Z',
   },
 ];
 
@@ -100,7 +109,17 @@ export function getAssignmentsForStudent(
   const validSubjectIds = subjects
     .filter((s) => isSubjectMatchingStudent(s, student))
     .map((s) => s.id);
-  return assignments.filter((a) => validSubjectIds.includes(a.subjectId));
+  return assignments.filter((a) => {
+    if (validSubjectIds.includes(a.subjectId)) return true;
+    // Fallback if subject list wasn't matched but targetClass matches
+    if (a.targetClass && a.targetClass === student.grade) {
+      if (!a.targetRoom || a.targetRoom === 'ALL' || a.targetRoom === 'ทุกห้อง') return true;
+      const subRoomNorm = a.targetRoom.replace(/^ห้อง\s*/, '').trim();
+      const stdRoomNorm = student.room.replace(/^ห้อง\s*/, '').trim();
+      return subRoomNorm === stdRoomNorm;
+    }
+    return false;
+  });
 }
 
 /**

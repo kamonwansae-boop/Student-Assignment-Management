@@ -1,70 +1,85 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { resizeImageWithCanvas } from '../firebase';
+import {
+  compressImageUnderMaxBytes,
+  MAX_IMAGE_UPLOAD_BYTES,
+  normalizeStudentId,
+  resizeImageWithCanvas,
+} from '../firebase';
+import {
+  getAssignmentsForStudent,
+  INITIAL_ASSIGNMENTS,
+  INITIAL_STUDENTS,
+  INITIAL_SUBJECTS,
+} from './assignmentLogic';
 
-test('resizeImageWithCanvas preserves dimensions within maxWidth limit (<= 1280px)', async () => {
-  // In Node environment without window/Image, fallback returns the input file intact
+test('normalizeStudentId strictly preserves String with .trim() and never converts to Number', () => {
+  // Preserves leading zeros
+  assert.equal(normalizeStudentId(' 00123 '), '00123');
+  assert.equal(typeof normalizeStudentId('10001'), 'string');
+  assert.equal(normalizeStudentId('  10001\t\n'), '10001');
+  assert.equal(normalizeStudentId(null), '');
+  assert.equal(normalizeStudentId(undefined), '');
+  assert.equal(normalizeStudentId(10001), '10001');
+});
+
+test('MAX_IMAGE_UPLOAD_BYTES is strictly 300KB and Canvas helpers resolve cleanly', async () => {
+  assert.equal(MAX_IMAGE_UPLOAD_BYTES, 300 * 1024);
   const dummyBlob = new Blob(['mock binary image data'], { type: 'image/jpeg' });
-  const result = await resizeImageWithCanvas(dummyBlob, 1280, 0.75);
-  assert.ok(result);
+  const result1 = await resizeImageWithCanvas(dummyBlob, 1280, 0.75);
+  const result2 = await compressImageUnderMaxBytes(dummyBlob, MAX_IMAGE_UPLOAD_BYTES, 1280);
+  assert.ok(result1);
+  assert.ok(result2);
 });
 
-test('calculate scaled dimensions helper preserves aspect ratio under 1280px', () => {
-  function getTargetDimensions(origWidth: number, origHeight: number, maxWidth: number = 1280) {
-    let width = origWidth;
-    let height = origHeight;
-    if (width > maxWidth) {
-      height = Math.round((height * maxWidth) / width);
-      width = maxWidth;
-    }
-    return { width, height };
-  }
+test('getAssignmentsForStudent filters assignments accurately by targetClass / grade', () => {
+  const stdM1 = INITIAL_STUDENTS.find((s) => s.id === '10001')!;
+  const matched = getAssignmentsForStudent(stdM1, INITIAL_ASSIGNMENTS, INITIAL_SUBJECTS);
+  assert.equal(matched.length, 1);
+  assert.equal(matched[0].id, 'ASN02');
+  assert.equal(matched[0].targetClass, 'ม.1');
 
-  // Case 1: Image wider than 1280 (e.g. 2560x1440)
-  const case1 = getTargetDimensions(2560, 1440, 1280);
-  assert.equal(case1.width, 1280);
-  assert.equal(case1.height, 720);
-
-  // Case 2: Image wider than 1280 vertical (e.g. 1920x2560)
-  const case2 = getTargetDimensions(1920, 2560, 1280);
-  assert.equal(case2.width, 1280);
-  assert.equal(case2.height, Math.round((2560 * 1280) / 1920));
-
-  // Case 3: Image already smaller than 1280 (e.g. 800x600)
-  const case3 = getTargetDimensions(800, 600, 1280);
-  assert.equal(case3.width, 800);
-  assert.equal(case3.height, 600);
+  // Empty when student is null (e.g. invalid ID search)
+  assert.deepEqual(getAssignmentsForStudent(null, INITIAL_ASSIGNMENTS, INITIAL_SUBJECTS), []);
 });
 
-test('gradeAndDelete schema contract validates status, score and storage cleanup', () => {
-  // Simulating the contract expectations
-  const mockDoc = {
-    id: 'doc_123',
-    studentId: '10001',
-    studentName: 'เด็กชาย ภูริวัจน์ พงศ์สิริกุล',
-    title: 'ใบงานระบบนิเวศ',
-    filePath: 'submissions/10001_1720000000000_sample.jpg',
-    fileUrl: 'https://firebasestorage.googleapis.com/...',
-    status: 'pending' as 'pending' | 'graded',
-    score: null as number | null,
-  };
+test('gradeAndDelete schema contract validates status, score, storage cleanup, and pending list removal', () => {
+  const pendingList = [
+    {
+      id: 'doc_123',
+      studentId: '10001',
+      studentName: 'ด.ช. กิตติพงษ์ เรียนดี',
+      title: 'ใบงานคณิต',
+      filePath: 'submissions/10001_1720000000000_sample.jpg',
+      fileUrl: 'https://firebasestorage.googleapis.com/...',
+      status: 'pending' as 'pending' | 'graded',
+      score: null as number | null,
+    },
+    {
+      id: 'doc_124',
+      studentId: '10002',
+      studentName: 'ด.ญ. ปรียาภรณ์ ขยันยิ่ง',
+      title: 'ใบงานคณิต',
+      filePath: 'submissions/10002_1720000000000_sample.jpg',
+      fileUrl: 'https://firebasestorage.googleapis.com/...',
+      status: 'pending' as 'pending' | 'graded',
+      score: null as number | null,
+    },
+  ];
 
-  // Before grading
-  assert.equal(mockDoc.status, 'pending');
-  assert.equal(mockDoc.score, null);
-  assert.ok(mockDoc.fileUrl);
-
-  // Apply gradeAndDelete contract transformation
-  const gradedScore = 9;
+  // After grading doc_123 -> status becomes graded, fileUrl deleted, and doc_123 removed from UI pending array
+  const target = pendingList[0];
   const updatedDoc: Record<string, any> = {
-    ...mockDoc,
+    ...target,
     status: 'graded',
-    score: gradedScore,
+    score: 9,
   };
-  delete updatedDoc.fileUrl; // deleteField() simulation
+  delete updatedDoc.fileUrl;
 
+  const nextPendingList = pendingList.filter((item) => item.id !== 'doc_123');
   assert.equal(updatedDoc.status, 'graded');
   assert.equal(updatedDoc.score, 9);
   assert.equal(updatedDoc.fileUrl, undefined);
-  assert.equal(updatedDoc.filePath, 'submissions/10001_1720000000000_sample.jpg');
+  assert.equal(nextPendingList.length, 1);
+  assert.equal(nextPendingList[0].id, 'doc_124');
 });

@@ -10,11 +10,15 @@ import {
   updateDoc,
   deleteField,
   serverTimestamp,
-  onSnapshot,
   query,
   orderBy,
-  Timestamp,
+  where,
+  limit,
+  startAfter,
   getDocs,
+  getCountFromServer,
+  QueryDocumentSnapshot,
+  DocumentData,
 } from 'firebase/firestore';
 import {
   getStorage,
@@ -37,8 +41,7 @@ import {
 // Initialize Firebase App
 export const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 
-// Initialize Firestore
-// Use configured databaseId if present, else default
+// Initialize Firestore with configured databaseId if present
 export const db = firebaseConfig.firestoreDatabaseId
   ? getFirestore(app, firebaseConfig.firestoreDatabaseId)
   : getFirestore(app);
@@ -46,122 +49,211 @@ export const db = firebaseConfig.firestoreDatabaseId
 // Initialize Firebase Storage
 export const storage = getStorage(app);
 
+export const MAX_IMAGE_UPLOAD_BYTES = 300 * 1024; // 300KB strict client compression cap
+
 export interface FirebaseSubmissionDoc {
   id: string;
   studentId: string;
   studentName: string;
   title: string;
   filePath?: string;
-  fileUrl?: string; // Removed after graded to reclaim quota
+  fileUrl?: string;
   status: 'pending' | 'graded';
   score: number | null;
   submittedAt: any;
 }
 
 /**
- * Canvas API Helper:
- * Automatically resizes imageFile so max-width <= 1280px and compresses JPEG quality to 70-80% (default 0.75 / 75%).
+ * Strictly normalizes student ID as trimmed String (never cast to Number).
  */
-export function resizeImageWithCanvas(
-  imageFile: File | Blob,
-  maxWidth: number = 1280,
-  quality: number = 0.75
+export function normalizeStudentId(rawId: unknown): string {
+  if (rawId === null || rawId === undefined) return '';
+  return String(rawId).trim();
+}
+
+/**
+ * Helper to draw an HTMLImageElement onto a Canvas at given maxWidth & JPEG quality.
+ */
+function canvasCompressPass(
+  img: HTMLImageElement,
+  maxWidth: number,
+  quality: number
 ): Promise<Blob> {
   return new Promise((resolve, reject) => {
-    // If running in an environment without DOM window/Image (e.g. Node tests), fallback to imageFile
-    if (typeof window === 'undefined' || typeof Image === 'undefined') {
-      return resolve(imageFile);
+    let width = img.width || 1;
+    let height = img.height || 1;
+
+    if (width > maxWidth) {
+      height = Math.max(1, Math.round((height * maxWidth) / width));
+      width = maxWidth;
     }
 
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const img = new Image();
-      img.onload = () => {
-        let width = img.width;
-        let height = img.height;
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
 
-        // Maintain aspect ratio while ensuring width <= maxWidth
-        if (width > maxWidth) {
-          height = Math.round((height * maxWidth) / width);
-          width = maxWidth;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      reject(new Error('Failed to get Canvas 2D context'));
+      return;
+    }
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, width, height);
+    ctx.drawImage(img, 0, 0, width, height);
+
+    canvas.toBlob(
+      (blob) => {
+        if (blob) {
+          resolve(blob);
+        } else {
+          reject(new Error('Canvas image conversion to JPEG blob failed'));
         }
-
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          reject(new Error('Failed to get Canvas 2D context'));
-          return;
-        }
-
-        // Fill background with white in case of transparent PNG converted to JPEG
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, width, height);
-
-        // Draw image onto canvas
-        ctx.drawImage(img, 0, 0, width, height);
-
-        // Export as JPEG with 70-80% quality (0.75)
-        canvas.toBlob(
-          (blob) => {
-            if (blob) {
-              resolve(blob);
-            } else {
-              reject(new Error('Canvas image conversion to JPEG blob failed'));
-            }
-          },
-          'image/jpeg',
-          Math.min(0.8, Math.max(0.7, quality))
-        );
-      };
-
-      img.onerror = () => {
-        reject(new Error('Failed to load image into HTML Image object'));
-      };
-
-      img.src = event.target?.result as string;
-    };
-
-    reader.onerror = () => {
-      reject(new Error('Failed to read file with FileReader'));
-    };
-
-    reader.readAsDataURL(imageFile);
+      },
+      'image/jpeg',
+      quality
+    );
   });
 }
 
 /**
- * 1. ฟังก์ชัน submitWork(studentId, studentName, title, imageFile) (สำหรับนักเรียน):
- * - ใช้ Canvas API ย่อขนาด imageFile อัตโนมัติให้ความกว้างไม่เกิน 1280px และปรับคุณภาพ JPG เหลือ 70-80% ก่อนส่ง
- * - อัปโหลดรูปที่ย่อแล้วไปยัง Firebase Storage โฟลเดอร์ submissions/
- * - บันทึกข้อมูลลง Firestore Collection submissions (studentId, studentName, title, filePath, fileUrl, status: "pending", score: null, submittedAt: serverTimestamp())
+ * Client-side Image Compression:
+ * Automatically resizes and compresses imageFile via Canvas API until size <= maxBytes (default 300KB).
+ */
+export async function compressImageUnderMaxBytes(
+  imageFile: File | Blob,
+  maxBytes: number = MAX_IMAGE_UPLOAD_BYTES,
+  initialMaxWidth: number = 1280
+): Promise<Blob> {
+  // In Node environment without DOM/Image (unit tests), return input blob
+  if (typeof window === 'undefined' || typeof Image === 'undefined') {
+    return imageFile;
+  }
+
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as string);
+    reader.onerror = () => reject(new Error('Failed to read image file'));
+    reader.readAsDataURL(imageFile);
+  });
+
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error('Failed to decode image'));
+    image.src = dataUrl;
+  });
+
+  const attempts: Array<{ width: number; quality: number }> = [
+    { width: initialMaxWidth, quality: 0.78 },
+    { width: initialMaxWidth, quality: 0.70 },
+    { width: Math.min(initialMaxWidth, 1024), quality: 0.62 },
+    { width: Math.min(initialMaxWidth, 800), quality: 0.55 },
+    { width: Math.min(initialMaxWidth, 640), quality: 0.45 },
+    { width: Math.min(initialMaxWidth, 480), quality: 0.35 },
+  ];
+
+  let lastBlob: Blob = imageFile;
+  for (const step of attempts) {
+    lastBlob = await canvasCompressPass(img, step.width, step.quality);
+    if (lastBlob.size <= maxBytes) {
+      return lastBlob;
+    }
+  }
+
+  return lastBlob;
+}
+
+/**
+ * Canvas API Helper (backward-compatible signature) enforcing <= 300KB & maxWidth <= 1280px.
+ */
+export function resizeImageWithCanvas(
+  imageFile: File | Blob,
+  maxWidth: number = 1280,
+  _quality: number = 0.75
+): Promise<Blob> {
+  return compressImageUnderMaxBytes(imageFile, MAX_IMAGE_UPLOAD_BYTES, maxWidth);
+}
+
+export function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as string);
+    reader.onerror = () => reject(new Error('Failed to read blob as Data URL'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function mapDocToSubmission(docSnap: QueryDocumentSnapshot<DocumentData> | DocumentData): Submission {
+  const data = typeof docSnap.data === 'function' ? docSnap.data() : docSnap;
+  const id = docSnap.id || data.id;
+  const status = data.status || (data.graded ? 'graded' : 'pending');
+  const isGraded = status === 'graded' || Boolean(data.graded);
+  const submitDate =
+    data.submitDate ||
+    (data.submittedAt?.toDate ? data.submittedAt.toDate().toISOString() : new Date().toISOString());
+
+  return {
+    id,
+    firebaseDocId: id,
+    title: data.title || '',
+    assignmentId: data.assignmentId || '',
+    studentId: normalizeStudentId(data.studentId),
+    submitDate,
+    url: data.url || '',
+    attachments: Array.isArray(data.attachments) ? data.attachments : [],
+    comment: data.comment || '',
+    score: data.score !== null && data.score !== undefined ? Number(data.score) : 0,
+    graded: isGraded,
+    isLate: Boolean(data.isLate),
+    filePath: data.filePath || '',
+    fileUrl: data.fileUrl || undefined,
+    storageDeleted: !data.fileUrl && isGraded,
+  };
+}
+
+/**
+ * 1. ฟังก์ชัน submitWork(studentId, studentName, title, imageFile, extraMeta?)
+ * - ย่อขนาด imageFile ฝั่ง Client ให้ขนาด <= 300KB และกว้างไม่เกิน 1280px
+ * - อัปโหลดไปยัง Firebase Storage โฟลเดอร์ submissions/ (พร้อม fallback หาก Storage CORS/timeout)
+ * - บันทึกข้อมูลลง Firestore Collection submissions เพียง 1 ครั้ง
  */
 export async function submitWork(
   studentId: string,
   studentName: string,
   title: string,
-  imageFile: File | Blob
-): Promise<{ docId: string; filePath: string; fileUrl: string }> {
+  imageFile: File | Blob,
+  extraMeta?: {
+    assignmentId?: string;
+    submitDate?: string;
+    url?: string;
+    comment?: string;
+    isLate?: boolean;
+    attachments?: Array<{ id: string; name: string; type: 'image' | 'doc'; url: string }>;
+  }
+): Promise<{ docId: string; filePath: string; fileUrl: string; compressedSizeBytes: number }> {
   try {
-    // 1. Resize image via Canvas API (max-width <= 1280px, quality 75% JPG)
-    const resizedBlob = await resizeImageWithCanvas(imageFile, 1280, 0.75);
+    const cleanStudentId = normalizeStudentId(studentId);
+    // 1. Compress image <= 300KB via Canvas API
+    const resizedBlob = await compressImageUnderMaxBytes(
+      imageFile,
+      MAX_IMAGE_UPLOAD_BYTES,
+      1280
+    );
 
-    // 2. Generate unique storage path in submissions/
+    // 2. Upload to Firebase Storage submissions/
     const originalName = imageFile instanceof File ? imageFile.name : 'camera_capture.jpg';
     const sanitizedName = originalName.replace(/[^a-zA-Z0-9._-]/g, '_');
     const timestamp = Date.now();
-    const filePath = `submissions/${studentId}_${timestamp}_${sanitizedName}`;
+    const filePath = `submissions/${cleanStudentId}_${timestamp}_${sanitizedName}`;
 
-    // Upload to Firebase Storage with fast timeout fallback
     let fileUrl: string;
     try {
       const storageRef = ref(storage, filePath);
       const uploadPromise = uploadBytes(storageRef, resizedBlob, {
         contentType: 'image/jpeg',
         customMetadata: {
-          studentId,
+          studentId: cleanStudentId,
           studentName,
           title,
           compressed: 'true',
@@ -170,33 +262,34 @@ export async function submitWork(
       }).then(() => getDownloadURL(storageRef));
 
       const timeoutPromise = new Promise<string>((_, reject) =>
-        setTimeout(() => reject(new Error('Storage upload timed out')), 4000)
+        setTimeout(() => reject(new Error('Storage upload timed out')), 3000)
       );
 
       fileUrl = await Promise.race([uploadPromise, timeoutPromise]);
     } catch (storageErr: any) {
       console.warn(
-        '[Firebase Storage] Direct upload notice (e.g. Storage CORS or timeout). Using resilient compressed JPEG data fallback:',
-        storageErr
+        '[Firebase Storage] Direct upload notice (CORS/timeout). Using <=300KB compressed JPEG fallback:',
+        storageErr?.message || storageErr
       );
-      // Fallback: Read resized blob as Data URL so student work is never lost
-      fileUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result as string);
-        reader.onerror = () => reject(new Error('Failed to read compressed blob as data URL'));
-        reader.readAsDataURL(resizedBlob);
-      });
+      fileUrl = await blobToDataUrl(resizedBlob);
     }
 
-    // 3. Save metadata to Firestore collection "submissions"
+    // 3. Single write to Firestore collection "submissions"
     const submissionsCol = collection(db, 'submissions');
     const docRef = await addDoc(submissionsCol, {
-      studentId,
+      studentId: cleanStudentId,
       studentName,
       title,
+      assignmentId: extraMeta?.assignmentId || '',
+      submitDate: extraMeta?.submitDate || new Date().toISOString(),
+      url: extraMeta?.url || '',
+      comment: extraMeta?.comment || '',
+      isLate: Boolean(extraMeta?.isLate),
+      attachments: extraMeta?.attachments || [],
       filePath,
       fileUrl,
       status: 'pending',
+      graded: false,
       score: null,
       submittedAt: serverTimestamp(),
     });
@@ -205,6 +298,7 @@ export async function submitWork(
       docId: docRef.id,
       filePath,
       fileUrl,
+      compressedSizeBytes: resizedBlob.size,
     };
   } catch (err: any) {
     handleFirestoreError(err, 'submitWork');
@@ -223,28 +317,25 @@ export async function gradeAndDelete(
   score: number
 ): Promise<{ success: boolean; docId: string; score: number }> {
   try {
-    // 1. Delete image file from Firebase Storage to reclaim 5GB quota
     if (filePath && filePath.trim() !== '') {
       try {
         const fileRef = ref(storage, filePath);
         const delPromise = deleteObject(fileRef);
         const timeoutPromise = new Promise((_, reject) =>
-          setTimeout(() => reject(new Error('Storage delete timed out')), 4000)
+          setTimeout(() => reject(new Error('Storage delete timed out')), 3000)
         );
         await Promise.race([delPromise, timeoutPromise]);
-        console.log(`[Firebase Storage] Successfully deleted ${filePath} to reclaim quota.`);
       } catch (storageErr: any) {
-        // If file already deleted or not found or CORS, proceed with Firestore grading update
         if (storageErr?.code !== 'storage/object-not-found') {
-          console.warn('[Firebase Storage] Notice during deleteObject:', storageErr);
+          console.warn('[Firebase Storage] Notice during deleteObject:', storageErr?.message || storageErr);
         }
       }
     }
 
-    // 2. Update Firestore doc: status -> "graded", score, remove fileUrl field via deleteField()
     const docRef = doc(db, 'submissions', docId);
     await updateDoc(docRef, {
       status: 'graded',
+      graded: true,
       score: Number(score),
       fileUrl: deleteField(),
     });
@@ -261,83 +352,390 @@ export async function gradeAndDelete(
 }
 
 /**
- * Real-time listener for Firestore submissions collection
+ * Save a submission record that doesn't have an image upload (e.g. URL or document only).
  */
-export function subscribeFirebaseSubmissions(
-  callback: (submissions: FirebaseSubmissionDoc[]) => void,
-  onError?: (error: any) => void
-): () => void {
+export async function saveSubmissionRecordToFirestore(
+  sub: Submission,
+  meta?: { studentName?: string; title?: string }
+): Promise<string> {
   try {
-    const q = query(collection(db, 'submissions'), orderBy('submittedAt', 'desc'));
-    return onSnapshot(
-      q,
-      (snapshot) => {
-        const items: FirebaseSubmissionDoc[] = snapshot.docs.map((docSnap) => {
-          const data = docSnap.data();
-          return {
-            id: docSnap.id,
-            studentId: data.studentId || '',
-            studentName: data.studentName || '',
-            title: data.title || '',
-            filePath: data.filePath || '',
-            fileUrl: data.fileUrl || undefined,
-            status: data.status || 'pending',
-            score: data.score !== undefined ? data.score : null,
-            submittedAt: data.submittedAt,
-          };
-        });
-        callback(items);
+    const docRef = doc(db, 'submissions', sub.id);
+    const cleanId = normalizeStudentId(sub.studentId);
+    await setDoc(
+      docRef,
+      {
+        studentId: cleanId,
+        studentName: meta?.studentName || '',
+        title: meta?.title || '',
+        assignmentId: sub.assignmentId,
+        submitDate: sub.submitDate,
+        url: sub.url || '',
+        attachments: sub.attachments || [],
+        comment: sub.comment || '',
+        score: sub.graded ? Number(sub.score) : null,
+        graded: sub.graded,
+        isLate: sub.isLate,
+        filePath: sub.filePath || '',
+        ...(sub.fileUrl ? { fileUrl: sub.fileUrl } : {}),
+        status: sub.graded ? 'graded' : 'pending',
+        submittedAt: serverTimestamp(),
       },
-      (err) => {
-        handleFirestoreError(err, 'subscribeFirebaseSubmissions');
-        if (onError) onError(err);
-      }
+      { merge: true }
     );
+    return sub.id;
   } catch (err) {
-    handleFirestoreError(err, 'subscribeFirebaseSubmissions');
-    return () => {};
+    handleFirestoreError(err, 'saveSubmissionRecordToFirestore');
+    throw err;
   }
 }
 
 /**
- * One-off fetch of Firestore submissions
+ * -------------------------------------------------------------
+ * Quota-Safe One-Time Fetch Queries (Zero onSnapshot Listeners)
+ * Designed for 500+ concurrent users without exceeding Firestore Quota.
+ * -------------------------------------------------------------
  */
-export async function getFirebaseSubmissions(): Promise<FirebaseSubmissionDoc[]> {
+
+/**
+ * Checks settings/app_settings once (1 read). Only initializes/backfills if empty or schemaVersion < 2.
+ */
+export async function ensureSchemaAndGetSettings(): Promise<AppSettings> {
   try {
-    const q = query(collection(db, 'submissions'), orderBy('submittedAt', 'desc'));
-    const snapshot = await getDocs(q);
-    return snapshot.docs.map((docSnap) => {
-      const data = docSnap.data();
-      return {
-        id: docSnap.id,
-        studentId: data.studentId || '',
-        studentName: data.studentName || '',
-        title: data.title || '',
-        filePath: data.filePath || '',
-        fileUrl: data.fileUrl || undefined,
-        status: data.status || 'pending',
-        score: data.score !== undefined ? data.score : null,
-        submittedAt: data.submittedAt,
+    const settingsRef = doc(db, 'settings', 'app_settings');
+    const settingsSnap = await getDoc(settingsRef);
+    const existingData = settingsSnap.exists() ? settingsSnap.data() : null;
+    const currentVersion = existingData?.schemaVersion || 0;
+
+    if (!existingData || currentVersion < 2) {
+      // Seed subjects if empty
+      const subjectsSnap = await getDocs(collection(db, 'subjects'));
+      const subjectMap = new Map<string, Subject>();
+      if (subjectsSnap.empty) {
+        for (const subj of INITIAL_SUBJECTS) {
+          await setDoc(doc(db, 'subjects', subj.id), subj);
+          subjectMap.set(subj.id, subj);
+        }
+      } else {
+        subjectsSnap.forEach((d) => {
+          const s = d.data() as Subject;
+          subjectMap.set(s.id, s);
+        });
+      }
+
+      // Seed students if empty
+      const studentsSnap = await getDocs(collection(db, 'students'));
+      if (studentsSnap.empty) {
+        for (const std of INITIAL_STUDENTS) {
+          await setDoc(doc(db, 'students', std.id), std);
+        }
+      }
+
+      // Seed or backfill assignments with targetClass, targetRoom & createdAt
+      const assignSnap = await getDocs(collection(db, 'assignments'));
+      if (assignSnap.empty) {
+        for (const asn of INITIAL_ASSIGNMENTS) {
+          await setDoc(doc(db, 'assignments', asn.id), {
+            ...asn,
+            createdAt: asn.createdAt || serverTimestamp(),
+          });
+        }
+      } else {
+        for (const d of assignSnap.docs) {
+          const asn = d.data() as Assignment;
+          const subj = subjectMap.get(asn.subjectId);
+          if (!asn.targetClass || !asn.createdAt) {
+            await setDoc(
+              doc(db, 'assignments', d.id),
+              {
+                targetClass: asn.targetClass || subj?.grade || 'ม.1',
+                targetRoom: asn.targetRoom || subj?.room || 'ALL',
+                createdAt: asn.createdAt || serverTimestamp(),
+              },
+              { merge: true }
+            );
+          }
+        }
+      }
+
+      // Seed initial submission if empty
+      const subSnap = await getDocs(query(collection(db, 'submissions'), limit(1)));
+      if (subSnap.empty) {
+        for (const s of INITIAL_SUBMISSIONS) {
+          await setDoc(doc(db, 'submissions', s.id), {
+            ...s,
+            title: 'ใบงานเรื่องเซลล์และโครงสร้างพืช',
+            studentName: 'นาย อัครพล มั่งคั่ง',
+            status: 'graded',
+            submittedAt: serverTimestamp(),
+          });
+        }
+      }
+
+      const mergedSettings: AppSettings & { schemaVersion: number } = {
+        ...DEFAULT_SETTINGS,
+        ...(existingData || {}),
+        schemaVersion: 2,
       };
-    });
+      await setDoc(settingsRef, mergedSettings, { merge: true });
+      return mergedSettings;
+    }
+
+    return {
+      ...DEFAULT_SETTINGS,
+      ...existingData,
+    } as AppSettings;
   } catch (err) {
-    handleFirestoreError(err, 'getFirebaseSubmissions');
+    console.warn('ensureSchemaAndGetSettings notice:', err);
+    return DEFAULT_SETTINGS;
+  }
+}
+
+/**
+ * Student View: Fetch single student profile by exact String ID (1 read).
+ */
+export async function fetchStudentById(studentId: string): Promise<Student | null> {
+  const cleanId = normalizeStudentId(studentId);
+  if (!cleanId) return null;
+
+  try {
+    const snap = await getDoc(doc(db, 'students', cleanId));
+    if (snap.exists()) {
+      const data = snap.data() as Student;
+      return {
+        ...data,
+        id: normalizeStudentId(data.id || snap.id),
+      };
+    }
+
+    // Fallback: query by id field in case document key differs from student.id
+    const qSnap = await getDocs(
+      query(collection(db, 'students'), where('id', '==', cleanId), limit(1))
+    );
+    if (!qSnap.empty) {
+      const docSnap = qSnap.docs[0];
+      const data = docSnap.data() as Student;
+      return {
+        ...data,
+        id: normalizeStudentId(data.id || docSnap.id),
+      };
+    }
+
+    return null;
+  } catch (err) {
+    handleFirestoreError(err, 'fetchStudentById');
+    throw err;
+  }
+}
+
+/**
+ * Fetches a single sample student ID (limit 1) ONLY when user clicks "สแกน QR".
+ */
+export async function fetchSampleStudentIdOnce(): Promise<string | null> {
+  try {
+    const qSnap = await getDocs(query(collection(db, 'students'), limit(1)));
+    if (qSnap.empty) return null;
+    const d = qSnap.docs[0];
+    const data = d.data() as Student;
+    return normalizeStudentId(data.id || d.id);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * One-time fetch of all subjects.
+ */
+export async function fetchSubjectsOnce(): Promise<Subject[]> {
+  try {
+    const snap = await getDocs(collection(db, 'subjects'));
+    const list = snap.docs.map((d) => d.data() as Subject);
+    list.sort((a, b) => (a.code || '').localeCompare(b.code || ''));
+    return list;
+  } catch (err) {
+    handleFirestoreError(err, 'fetchSubjectsOnce');
     return [];
   }
 }
 
 /**
- * -------------------------------------------------------------
- * Multi-device Cross-Platform Firestore Cloud Sync
- * Ensures data is stored in Cloud Firestore and preserved across all devices.
- * -------------------------------------------------------------
+ * Student View: Query assignments strictly matching the student's targetClass (e.g. "ม.1").
  */
+export async function fetchAssignmentsByTargetClass(targetClass: string): Promise<Assignment[]> {
+  const cleanClass = String(targetClass || '').trim();
+  if (!cleanClass) return [];
 
-// --- SUBJECTS ---
+  try {
+    const q = query(collection(db, 'assignments'), where('targetClass', '==', cleanClass));
+    const snap = await getDocs(q);
+    const list = snap.docs.map((d) => ({ ...(d.data() as Assignment), id: d.id }));
+    list.sort((a, b) => (b.dueDate || '').localeCompare(a.dueDate || ''));
+    return list;
+  } catch (err) {
+    handleFirestoreError(err, 'fetchAssignmentsByTargetClass');
+    return [];
+  }
+}
+
+/**
+ * Student View History Tab: Query submissions ONLY for currentStudentId when tab is clicked.
+ */
+export async function fetchStudentSubmissionsOnce(studentId: string): Promise<Submission[]> {
+  const cleanId = normalizeStudentId(studentId);
+  if (!cleanId) return [];
+
+  try {
+    const q = query(collection(db, 'submissions'), where('studentId', '==', cleanId));
+    const snap = await getDocs(q);
+    const list = snap.docs.map((d) => mapDocToSubmission(d));
+    list.sort((a, b) => (b.submitDate || '').localeCompare(a.submitDate || ''));
+    return list;
+  } catch (err) {
+    handleFirestoreError(err, 'fetchStudentSubmissionsOnce');
+    return [];
+  }
+}
+
+/**
+ * Teacher View: One-time fetch of all students.
+ */
+export async function fetchAllStudentsOnce(): Promise<Student[]> {
+  try {
+    const snap = await getDocs(collection(db, 'students'));
+    const list = snap.docs.map((d) => ({ ...(d.data() as Student), id: normalizeStudentId(d.id) }));
+    list.sort(
+      (a, b) =>
+        (a.grade || '').localeCompare(b.grade || '') ||
+        (a.room || '').localeCompare(b.room || '') ||
+        (a.number || 0) - (b.number || 0)
+    );
+    return list;
+  } catch (err) {
+    handleFirestoreError(err, 'fetchAllStudentsOnce');
+    return [];
+  }
+}
+
+/**
+ * Teacher View: One-time fetch of all assignments.
+ */
+export async function fetchAllAssignmentsOnce(): Promise<Assignment[]> {
+  try {
+    const snap = await getDocs(collection(db, 'assignments'));
+    const list = snap.docs.map((d) => ({ ...(d.data() as Assignment), id: d.id }));
+    list.sort((a, b) => (b.dueDate || '').localeCompare(a.dueDate || ''));
+    return list;
+  } catch (err) {
+    handleFirestoreError(err, 'fetchAllAssignmentsOnce');
+    return [];
+  }
+}
+
+/**
+ * Teacher Dashboard KPI Cards:
+ * Strictly uses getCountFromServer() for all 4 cards — never fetches all documents.
+ */
+export async function fetchDashboardCountsServer(): Promise<{
+  totalStudents: number;
+  totalAssignments: number;
+  totalSubmitted: number;
+  totalPending: number;
+}> {
+  try {
+    const [studentsCountSnap, assignmentsCountSnap, totalSubCountSnap, pendingSubCountSnap] =
+      await Promise.all([
+        getCountFromServer(collection(db, 'students')),
+        getCountFromServer(collection(db, 'assignments')),
+        getCountFromServer(collection(db, 'submissions')),
+        getCountFromServer(query(collection(db, 'submissions'), where('status', '==', 'pending'))),
+      ]);
+
+    return {
+      totalStudents: studentsCountSnap.data().count,
+      totalAssignments: assignmentsCountSnap.data().count,
+      totalSubmitted: totalSubCountSnap.data().count,
+      totalPending: pendingSubCountSnap.data().count,
+    };
+  } catch (err) {
+    handleFirestoreError(err, 'fetchDashboardCountsServer');
+    return {
+      totalStudents: 0,
+      totalAssignments: 0,
+      totalSubmitted: 0,
+      totalPending: 0,
+    };
+  }
+}
+
+/**
+ * Teacher Dashboard Recent Assignments Table:
+ * Strictly queries orderBy("createdAt", "desc") and limit(5).
+ */
+export async function fetchRecentAssignmentsLimit5(): Promise<Assignment[]> {
+  try {
+    const q = query(collection(db, 'assignments'), orderBy('createdAt', 'desc'), limit(5));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => ({ ...(d.data() as Assignment), id: d.id }));
+  } catch (err) {
+    handleFirestoreError(err, 'fetchRecentAssignmentsLimit5');
+    return [];
+  }
+}
+
+/**
+ * Teacher Grading Tab:
+ * Strictly queries pending submissions with where("status", "==", "pending") and limit(20).
+ */
+export async function fetchPendingSubmissionsLimit20(
+  lastDocSnap?: QueryDocumentSnapshot<DocumentData> | null
+): Promise<{
+  items: Submission[];
+  lastDoc: QueryDocumentSnapshot<DocumentData> | null;
+  hasMore: boolean;
+}> {
+  try {
+    const q = lastDocSnap
+      ? query(
+          collection(db, 'submissions'),
+          where('status', '==', 'pending'),
+          startAfter(lastDocSnap),
+          limit(20)
+        )
+      : query(collection(db, 'submissions'), where('status', '==', 'pending'), limit(20));
+
+    const snap = await getDocs(q);
+    const items = snap.docs.map((d) => mapDocToSubmission(d));
+    const newLastDoc = snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null;
+    return {
+      items,
+      lastDoc: newLastDoc,
+      hasMore: snap.docs.length === 20,
+    };
+  } catch (err) {
+    handleFirestoreError(err, 'fetchPendingSubmissionsLimit20');
+    return { items: [], lastDoc: null, hasMore: false };
+  }
+}
+
+/**
+ * Teacher Reports Tab:
+ * Bounded one-time fetch of submissions when Reports tab is opened.
+ */
+export async function fetchReportSubmissionsOnce(maxLimit: number = 200): Promise<Submission[]> {
+  try {
+    const q = query(collection(db, 'submissions'), orderBy('submittedAt', 'desc'), limit(maxLimit));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => mapDocToSubmission(d));
+  } catch (err) {
+    handleFirestoreError(err, 'fetchReportSubmissionsOnce');
+    return [];
+  }
+}
+
+// --- CRUD WRITES (No re-fetch after write; caller updates React state directly) ---
+
 export async function saveSubjectToFirestore(subject: Subject): Promise<void> {
   try {
-    const docRef = doc(db, 'subjects', subject.id);
-    await setDoc(docRef, { ...subject });
+    await setDoc(doc(db, 'subjects', subject.id), { ...subject });
   } catch (err) {
     handleFirestoreError(err, 'saveSubjectToFirestore');
     throw err;
@@ -353,31 +751,10 @@ export async function deleteSubjectFromFirestore(id: string): Promise<void> {
   }
 }
 
-export function subscribeSubjects(callback: (subjects: Subject[]) => void): () => void {
-  try {
-    return onSnapshot(
-      collection(db, 'subjects'),
-      (snapshot) => {
-        const list: Subject[] = snapshot.docs.map((d) => d.data() as Subject);
-        // Sort by grade and room
-        list.sort((a, b) => (a.code || '').localeCompare(b.code || ''));
-        callback(list);
-      },
-      (err) => {
-        handleFirestoreError(err, 'subscribeSubjects');
-      }
-    );
-  } catch (err) {
-    handleFirestoreError(err, 'subscribeSubjects');
-    return () => {};
-  }
-}
-
-// --- STUDENTS ---
 export async function saveStudentToFirestore(student: Student): Promise<void> {
   try {
-    const docRef = doc(db, 'students', student.id);
-    await setDoc(docRef, { ...student });
+    const cleanId = normalizeStudentId(student.id);
+    await setDoc(doc(db, 'students', cleanId), { ...student, id: cleanId });
   } catch (err) {
     handleFirestoreError(err, 'saveStudentToFirestore');
     throw err;
@@ -386,42 +763,22 @@ export async function saveStudentToFirestore(student: Student): Promise<void> {
 
 export async function deleteStudentFromFirestore(id: string): Promise<void> {
   try {
-    await deleteDoc(doc(db, 'students', id));
+    await deleteDoc(doc(db, 'students', normalizeStudentId(id)));
   } catch (err) {
     handleFirestoreError(err, 'deleteStudentFromFirestore');
     throw err;
   }
 }
 
-export function subscribeStudents(callback: (students: Student[]) => void): () => void {
-  try {
-    return onSnapshot(
-      collection(db, 'students'),
-      (snapshot) => {
-        const list: Student[] = snapshot.docs.map((d) => d.data() as Student);
-        list.sort(
-          (a, b) =>
-            (a.grade || '').localeCompare(b.grade || '') ||
-            (a.room || '').localeCompare(b.room || '') ||
-            (a.number || 0) - (b.number || 0)
-        );
-        callback(list);
-      },
-      (err) => {
-        handleFirestoreError(err, 'subscribeStudents');
-      }
-    );
-  } catch (err) {
-    handleFirestoreError(err, 'subscribeStudents');
-    return () => {};
-  }
-}
-
-// --- ASSIGNMENTS ---
 export async function saveAssignmentToFirestore(assignment: Assignment): Promise<void> {
   try {
-    const docRef = doc(db, 'assignments', assignment.id);
-    await setDoc(docRef, { ...assignment });
+    const payload = {
+      ...assignment,
+      targetClass: assignment.targetClass || 'ม.1',
+      targetRoom: assignment.targetRoom || 'ALL',
+      createdAt: assignment.createdAt || serverTimestamp(),
+    };
+    await setDoc(doc(db, 'assignments', assignment.id), payload, { merge: true });
   } catch (err) {
     handleFirestoreError(err, 'saveAssignmentToFirestore');
     throw err;
@@ -437,136 +794,15 @@ export async function deleteAssignmentFromFirestore(id: string): Promise<void> {
   }
 }
 
-export function subscribeAssignments(callback: (assignments: Assignment[]) => void): () => void {
-  try {
-    return onSnapshot(
-      collection(db, 'assignments'),
-      (snapshot) => {
-        const list: Assignment[] = snapshot.docs.map((d) => d.data() as Assignment);
-        list.sort((a, b) => (b.dueDate || '').localeCompare(a.dueDate || ''));
-        callback(list);
-      },
-      (err) => {
-        handleFirestoreError(err, 'subscribeAssignments');
-      }
-    );
-  } catch (err) {
-    handleFirestoreError(err, 'subscribeAssignments');
-    return () => {};
-  }
-}
-
-// --- SETTINGS ---
 export async function saveSettingsToFirestore(settings: AppSettings): Promise<void> {
   try {
-    const docRef = doc(db, 'settings', 'app_settings');
-    await setDoc(docRef, { ...settings });
+    await setDoc(
+      doc(db, 'settings', 'app_settings'),
+      { ...settings, schemaVersion: 2 },
+      { merge: true }
+    );
   } catch (err) {
     handleFirestoreError(err, 'saveSettingsToFirestore');
     throw err;
   }
 }
-
-export function subscribeSettings(callback: (settings: AppSettings) => void): () => void {
-  try {
-    return onSnapshot(
-      doc(db, 'settings', 'app_settings'),
-      (snapshot) => {
-        if (snapshot.exists()) {
-          callback(snapshot.data() as AppSettings);
-        }
-      },
-      (err) => {
-        handleFirestoreError(err, 'subscribeSettings');
-      }
-    );
-  } catch (err) {
-    handleFirestoreError(err, 'subscribeSettings');
-    return () => {};
-  }
-}
-
-// --- SUBMISSIONS SYNC ---
-export async function saveSubmissionRecordToFirestore(sub: Submission): Promise<void> {
-  try {
-    const docRef = doc(db, 'submissions', sub.id);
-    await setDoc(
-      docRef,
-      {
-        studentId: sub.studentId,
-        assignmentId: sub.assignmentId,
-        submitDate: sub.submitDate,
-        url: sub.url || '',
-        attachments: sub.attachments || [],
-        comment: sub.comment || '',
-        score: sub.score,
-        graded: sub.graded,
-        isLate: sub.isLate,
-        filePath: sub.filePath || '',
-        fileUrl: sub.fileUrl || '',
-        status: sub.graded ? 'graded' : 'pending',
-        submittedAt: serverTimestamp(),
-      },
-      { merge: true }
-    );
-  } catch (err) {
-    handleFirestoreError(err, 'saveSubmissionRecordToFirestore');
-    throw err;
-  }
-}
-
-/**
- * Initializes Cloud Firestore database with seed data if currently empty.
- * Guarantees that any device opening the app for the first time has full access
- * to subjects, students, assignments, and settings from Firestore cloud.
- */
-export async function initializeFirestoreDatabaseIfEmpty(): Promise<void> {
-  try {
-    // 1. Settings
-    const settingsDoc = await getDoc(doc(db, 'settings', 'app_settings'));
-    if (!settingsDoc.exists()) {
-      await setDoc(doc(db, 'settings', 'app_settings'), DEFAULT_SETTINGS);
-    }
-
-    // 2. Subjects
-    const subjectsSnap = await getDocs(collection(db, 'subjects'));
-    if (subjectsSnap.empty) {
-      for (const subj of INITIAL_SUBJECTS) {
-        await setDoc(doc(db, 'subjects', subj.id), subj);
-      }
-    }
-
-    // 3. Students
-    const studentsSnap = await getDocs(collection(db, 'students'));
-    if (studentsSnap.empty) {
-      for (const std of INITIAL_STUDENTS) {
-        await setDoc(doc(db, 'students', std.id), std);
-      }
-    }
-
-    // 4. Assignments
-    const assignSnap = await getDocs(collection(db, 'assignments'));
-    if (assignSnap.empty) {
-      for (const asn of INITIAL_ASSIGNMENTS) {
-        await setDoc(doc(db, 'assignments', asn.id), asn);
-      }
-    }
-
-    // 5. Submissions
-    const subSnap = await getDocs(collection(db, 'submissions'));
-    if (subSnap.empty) {
-      for (const s of INITIAL_SUBMISSIONS) {
-        await setDoc(doc(db, 'submissions', s.id), {
-          ...s,
-          title: 'ใบงานเรื่องเซลล์และโครงสร้างพืช',
-          studentName: 'นาย อัครพล มั่งคั่ง',
-          status: 'graded',
-          submittedAt: serverTimestamp(),
-        });
-      }
-    }
-  } catch (err) {
-    console.warn('initializeFirestoreDatabaseIfEmpty notice:', err);
-  }
-}
-

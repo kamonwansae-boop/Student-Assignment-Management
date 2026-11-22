@@ -51,7 +51,8 @@ export const AssignmentModal: React.FC<AssignmentModalProps> = ({
         setDueDate(d.toISOString().slice(0, 16));
       }
     }
-  }, [isOpen, assignmentToEdit, subjects]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, assignmentToEdit]);
 
   if (!isOpen) return null;
 

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Users,
   FolderOpen,
@@ -6,31 +6,84 @@ import {
   Hourglass,
   History,
   PlusCircle,
-  Calendar,
 } from 'lucide-react';
-import { Assignment, Student, Subject, Submission } from '../../types';
-import { calculateDashboardStats, formatThaiDateTime } from '../../utils/assignmentLogic';
+import { Assignment, Subject } from '../../types';
+import { formatThaiDateTime } from '../../utils/assignmentLogic';
+import {
+  fetchDashboardCountsServer,
+  fetchRecentAssignmentsLimit5,
+} from '../../firebase';
 
 interface DashboardTabProps {
-  students: Student[];
   assignments: Assignment[];
-  submissions: Submission[];
   subjects: Subject[];
   onOpenNewAssignment: () => void;
 }
 
 export const DashboardTab: React.FC<DashboardTabProps> = ({
-  students,
   assignments,
-  submissions,
   subjects,
   onOpenNewAssignment,
 }) => {
-  const stats = calculateDashboardStats(students, assignments, submissions);
+  const [counts, setCounts] = useState({
+    totalStudents: 0,
+    totalAssignments: 0,
+    totalSubmitted: 0,
+    totalPending: 0,
+  });
+  const [recentAssignments, setRecentAssignments] = useState<Assignment[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const initialCountSnapshotRef = useRef<number | null>(null);
+
+  // Strictly runs ONCE on mount: 4 getCountFromServer() calls + 1 limit(5) query
+  useEffect(() => {
+    let mounted = true;
+    const loadDashboard = async () => {
+      setIsLoading(true);
+      try {
+        const [serverCounts, latestFive] = await Promise.all([
+          fetchDashboardCountsServer(),
+          fetchRecentAssignmentsLimit5(),
+        ]);
+        if (!mounted) return;
+        setCounts(serverCounts);
+        setRecentAssignments(latestFive);
+        initialCountSnapshotRef.current = assignments.length;
+      } finally {
+        if (mounted) setIsLoading(false);
+      }
+    };
+    loadDashboard();
+    return () => {
+      mounted = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Sync newly added assignment directly in state without re-fetching Firestore
+  useEffect(() => {
+    if (initialCountSnapshotRef.current === null) return;
+    if (assignments.length === 0) return;
+    const latestFromState = assignments[0];
+    if (!latestFromState) return;
+
+    setRecentAssignments((prev) => {
+      const exists = prev.some((a) => a.id === latestFromState.id);
+      if (exists) {
+        return prev.map((a) => (a.id === latestFromState.id ? latestFromState : a));
+      }
+      if (assignments.length > initialCountSnapshotRef.current!) {
+        initialCountSnapshotRef.current = assignments.length;
+        setCounts((c) => ({ ...c, totalAssignments: c.totalAssignments + 1 }));
+        return [latestFromState, ...prev].slice(0, 5);
+      }
+      return prev;
+    });
+  }, [assignments]);
 
   return (
     <div className="space-y-6">
-      {/* 4 Stat KPI Cards */}
+      {/* 4 Stat KPI Cards (strictly from Firestore getCountFromServer) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {/* Total Students */}
         <div className="glass-card rounded-2xl p-5 border-l-4 border-blue-600 flex items-center justify-between shadow-md">
@@ -38,7 +91,9 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
             <p className="text-xs font-bold text-slate-500 uppercase tracking-wide">
               จำนวนนักเรียนทั้งหมด
             </p>
-            <p className="text-3xl font-extrabold text-slate-900 mt-1">{stats.totalStudents}</p>
+            <p className="text-3xl font-extrabold text-slate-900 mt-1">
+              {isLoading ? '...' : counts.totalStudents}
+            </p>
             <span className="text-xs text-blue-600 font-semibold">คนในระบบ</span>
           </div>
           <div className="w-12 h-12 rounded-xl bg-blue-100 text-blue-600 flex items-center justify-center text-2xl shadow-inner">
@@ -52,7 +107,9 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
             <p className="text-xs font-bold text-slate-500 uppercase tracking-wide">
               งานที่มอบหมายทั้งหมด
             </p>
-            <p className="text-3xl font-extrabold text-slate-900 mt-1">{stats.totalAssignments}</p>
+            <p className="text-3xl font-extrabold text-slate-900 mt-1">
+              {isLoading ? '...' : counts.totalAssignments}
+            </p>
             <span className="text-xs text-amber-600 font-semibold">รายการ</span>
           </div>
           <div className="w-12 h-12 rounded-xl bg-amber-100 text-amber-600 flex items-center justify-center text-2xl shadow-inner">
@@ -66,7 +123,9 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
             <p className="text-xs font-bold text-slate-500 uppercase tracking-wide">
               รายการที่ส่งงานแล้ว
             </p>
-            <p className="text-3xl font-extrabold text-slate-900 mt-1">{stats.totalSubmitted}</p>
+            <p className="text-3xl font-extrabold text-slate-900 mt-1">
+              {isLoading ? '...' : counts.totalSubmitted}
+            </p>
             <span className="text-xs text-emerald-600 font-semibold">ครั้งที่ส่ง</span>
           </div>
           <div className="w-12 h-12 rounded-xl bg-emerald-100 text-emerald-600 flex items-center justify-center text-2xl shadow-inner">
@@ -80,7 +139,9 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
             <p className="text-xs font-bold text-slate-500 uppercase tracking-wide">
               รายการที่รอตรวจ
             </p>
-            <p className="text-3xl font-extrabold text-slate-900 mt-1">{stats.totalPending}</p>
+            <p className="text-3xl font-extrabold text-slate-900 mt-1">
+              {isLoading ? '...' : counts.totalPending}
+            </p>
             <span className="text-xs text-rose-600 font-semibold">รอครูให้คะแนน</span>
           </div>
           <div className="w-12 h-12 rounded-xl bg-rose-100 text-rose-600 flex items-center justify-center text-2xl shadow-inner">
@@ -89,12 +150,12 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
         </div>
       </div>
 
-      {/* Recent Assignments Table */}
+      {/* Recent Assignments Table (Strictly limit(5) + orderBy createdAt desc) */}
       <div className="glass-card rounded-2xl p-5 shadow-lg space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <h3 className="text-base sm:text-lg font-bold text-slate-800 flex items-center gap-2">
             <History className="w-5 h-5 text-indigo-600" />
-            <span>ตารางงานที่มอบหมายล่าสุด</span>
+            <span>ตารางงานที่มอบหมายล่าสุด (5 รายการ)</span>
           </h3>
           <button
             type="button"
@@ -113,49 +174,48 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                 <th className="p-3.5 text-center w-12">ลำดับ</th>
                 <th className="p-3.5">ชื่องาน</th>
                 <th className="p-3.5">รายวิชา</th>
+                <th className="p-3.5 text-center">ระดับชั้น</th>
                 <th className="p-3.5 text-center">กำหนดส่ง</th>
-                <th className="p-3.5 text-center">ส่งแล้ว</th>
-                <th className="p-3.5 text-center">รอตรวจ</th>
+                <th className="p-3.5 text-center">คะแนนเต็ม</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-sm">
-              {assignments.length === 0 ? (
+              {isLoading ? (
+                <tr>
+                  <td colSpan={6} className="p-8 text-center text-slate-500 font-semibold">
+                    กำลังโหลดสรุปข้อมูล...
+                  </td>
+                </tr>
+              ) : recentAssignments.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="p-8 text-center text-slate-400">
                     ยังไม่มีรายการงานที่มอบหมาย
                   </td>
                 </tr>
               ) : (
-                assignments.map((assign, index) => {
+                recentAssignments.map((assign, index) => {
                   const subject = subjects.find((s) => s.id === assign.subjectId);
-                  const relatedSubs = submissions.filter((s) => s.assignmentId === assign.id);
-                  const subCount = relatedSubs.length;
-                  const pendingCount = relatedSubs.filter((s) => !s.graded).length;
-
                   return (
                     <tr key={assign.id} className="hover:bg-slate-50 transition">
                       <td className="p-3.5 text-center font-bold text-slate-500">{index + 1}</td>
                       <td className="p-3.5 font-bold text-slate-900">{assign.title}</td>
                       <td className="p-3.5 text-xs text-sky-700 font-bold">
-                        {subject?.name} ({subject?.code || ''})
+                        {subject?.name || '-'} ({subject?.code || '-'})
+                      </td>
+                      <td className="p-3.5 text-center">
+                        <span className="bg-indigo-50 text-indigo-700 border border-indigo-200 text-xs font-bold px-2.5 py-0.5 rounded-md">
+                          {assign.targetClass || subject?.grade || '-'}
+                          {assign.targetRoom && assign.targetRoom !== 'ALL'
+                            ? `/${assign.targetRoom}`
+                            : ''}
+                        </span>
                       </td>
                       <td className="p-3.5 text-center text-xs text-slate-600">
                         {formatThaiDateTime(assign.dueDate)}
                       </td>
                       <td className="p-3.5 text-center">
-                        <span className="bg-emerald-100 text-emerald-800 text-xs font-bold px-2.5 py-1 rounded-full">
-                          {subCount} คน
-                        </span>
-                      </td>
-                      <td className="p-3.5 text-center">
-                        <span
-                          className={`text-xs font-bold px-2.5 py-1 rounded-full ${
-                            pendingCount > 0
-                              ? 'bg-rose-100 text-rose-800'
-                              : 'bg-slate-100 text-slate-600'
-                          }`}
-                        >
-                          {pendingCount} คน
+                        <span className="bg-amber-100 text-amber-800 text-xs font-bold px-2.5 py-1 rounded-full">
+                          {assign.maxScore} คะแนน
                         </span>
                       </td>
                     </tr>

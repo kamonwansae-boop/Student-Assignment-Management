@@ -127,6 +127,14 @@
           "type": "string",
           "description": "Subject ID"
         },
+        "targetClass": {
+          "type": "string",
+          "description": "Target student grade class (e.g. ม.1, ม.4, ม.5)"
+        },
+        "targetRoom": {
+          "type": "string",
+          "description": "Target classroom room (e.g. 1, 2, ALL)"
+        },
         "maxScore": {
           "type": "number",
           "description": "Maximum score attainable"
@@ -138,9 +146,14 @@
         "dueDate": {
           "type": "string",
           "description": "Deadline timestamp ISO string"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation timestamp for ordering latest assignments"
         }
       },
-      "required": ["title", "subjectId", "maxScore", "dueDate"]
+      "required": ["title", "subjectId", "targetClass", "maxScore", "dueDate"]
     },
     "settings": {
       "title": "Settings",

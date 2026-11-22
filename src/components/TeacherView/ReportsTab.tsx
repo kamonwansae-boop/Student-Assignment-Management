@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { FileSpreadsheet, Download, Filter, Check } from 'lucide-react';
 import { Assignment, Student, Subject, Submission } from '../../types';
 import { filterReportData } from '../../utils/assignmentLogic';
@@ -9,6 +9,8 @@ interface ReportsTabProps {
   students: Student[];
   assignments: Assignment[];
   subjects: Subject[];
+  onLoadReportSubmissions: () => Promise<void> | void;
+  isLoadingReports: boolean;
 }
 
 export const ReportsTab: React.FC<ReportsTabProps> = ({
@@ -16,11 +18,19 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
   students,
   assignments,
   subjects,
+  onLoadReportSubmissions,
+  isLoadingReports,
 }) => {
   const [subjectFilter, setSubjectFilter] = useState('ALL');
   const [gradeFilter, setGradeFilter] = useState('ALL');
   const [roomFilter, setRoomFilter] = useState('ALL');
   const [exported, setExported] = useState(false);
+
+  // One-time bounded fetch of submissions when Reports tab is opened
+  useEffect(() => {
+    onLoadReportSubmissions();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const filteredSubs = filterReportData(
     submissions,
@@ -62,7 +72,7 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
         </button>
       </div>
 
-      {/* Filter Options */}
+      {/* Filter Options (In-memory) */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-slate-50 p-3 rounded-xl border border-slate-200">
         <div>
           <label className="block text-xs font-bold text-slate-700 mb-1 flex items-center gap-1">
@@ -146,7 +156,13 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100 text-xs">
-            {filteredSubs.length === 0 ? (
+            {isLoadingReports && submissions.length === 0 ? (
+              <tr>
+                <td colSpan={8} className="p-8 text-center text-slate-500 font-semibold">
+                  กำลังโหลดข้อมูลรายงาน...
+                </td>
+              </tr>
+            ) : filteredSubs.length === 0 ? (
               <tr>
                 <td colSpan={8} className="p-8 text-center text-slate-400">
                   ไม่พบข้อมูลตามเงื่อนไขตัวกรอง

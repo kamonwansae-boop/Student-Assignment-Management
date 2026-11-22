@@ -10,24 +10,21 @@ interface CameraModalProps {
 export const CameraModal: React.FC<CameraModalProps> = ({ isOpen, onClose, onCapture }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [stream, setStream] = useState<MediaStream | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
 
-  useEffect(() => {
-    if (!isOpen) {
-      stopCamera();
-      return;
+  const stopCamera = () => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
     }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+  };
 
-    startCamera();
-
-    return () => {
-      stopCamera();
-    };
-  }, [isOpen, facingMode]);
-
-  const startCamera = async () => {
+  const startCamera = async (mode: 'environment' | 'user') => {
     setCameraError(null);
     try {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -35,11 +32,11 @@ export const CameraModal: React.FC<CameraModalProps> = ({ isOpen, onClose, onCap
       }
 
       const mediaStream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: facingMode },
+        video: { facingMode: mode },
         audio: false,
       });
 
-      setStream(mediaStream);
+      streamRef.current = mediaStream;
       if (videoRef.current) {
         videoRef.current.srcObject = mediaStream;
       }
@@ -54,15 +51,18 @@ export const CameraModal: React.FC<CameraModalProps> = ({ isOpen, onClose, onCap
     }
   };
 
-  const stopCamera = () => {
-    if (stream) {
-      stream.getTracks().forEach((track) => track.stop());
-      setStream(null);
+  useEffect(() => {
+    if (!isOpen) {
+      stopCamera();
+      return;
     }
-    if (videoRef.current) {
-      videoRef.current.srcObject = null;
-    }
-  };
+
+    startCamera(facingMode);
+
+    return () => {
+      stopCamera();
+    };
+  }, [isOpen, facingMode]);
 
   const handleCapture = () => {
     if (!videoRef.current || !canvasRef.current) return;
@@ -113,7 +113,8 @@ export const CameraModal: React.FC<CameraModalProps> = ({ isOpen, onClose, onCap
             <AlertTriangle className="w-8 h-8 text-rose-500 mx-auto" />
             <p className="text-xs text-rose-700 font-semibold">{cameraError}</p>
             <button
-              onClick={startCamera}
+              type="button"
+              onClick={() => startCamera(facingMode)}
               className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-lg transition"
             >
               ลองใหม่อีกครั้ง

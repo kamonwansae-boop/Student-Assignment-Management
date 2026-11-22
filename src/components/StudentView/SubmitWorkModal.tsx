@@ -12,6 +12,11 @@ import {
 } from 'lucide-react';
 import { Assignment, AttachmentItem, Student, Subject, Submission } from '../../types';
 import { formatThaiDateTime } from '../../utils/assignmentLogic';
+import {
+  blobToDataUrl,
+  compressImageUnderMaxBytes,
+  MAX_IMAGE_UPLOAD_BYTES,
+} from '../../firebase';
 
 interface SubmitWorkModalProps {
   isOpen: boolean;
@@ -52,6 +57,8 @@ export const SubmitWorkModal: React.FC<SubmitWorkModalProps> = ({
   const [attachments, setAttachments] = useState<AttachmentItem[]>([]);
   const [pendingImageFile, setPendingImageFile] = useState<File | Blob | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isCompressing, setIsCompressing] = useState(false);
+  const [compressedInfo, setCompressedInfo] = useState<string>('');
   const [validationError, setValidationError] = useState('');
 
   useEffect(() => {
@@ -67,21 +74,19 @@ export const SubmitWorkModal: React.FC<SubmitWorkModalProps> = ({
       }
       setPendingImageFile(null);
       setIsSubmitting(false);
+      setIsCompressing(false);
+      setCompressedInfo('');
       setValidationError('');
     }
   }, [isOpen, existingSubmission]);
 
   // When camera snapshot arrives from CameraModal
   useEffect(() => {
-    if (cameraCapturedPhoto) {
-      const newAttachment: AttachmentItem = {
-        id: 'att_' + Date.now(),
-        name: `ภาพถ่ายจากกล้อง_${new Date().toLocaleTimeString('th-TH')}.jpg`,
-        type: 'image',
-        url: cameraCapturedPhoto,
-      };
-      setAttachments((prev) => [...prev, newAttachment]);
-      // Convert data URL to Blob for Firebase upload
+    if (!cameraCapturedPhoto) return;
+
+    let cancelled = false;
+    const processCameraCapture = async () => {
+      setIsCompressing(true);
       try {
         const parts = cameraCapturedPhoto.split(',');
         const mime = parts[0].match(/:(.*?);/)?.[1] || 'image/jpeg';
@@ -91,42 +96,94 @@ export const SubmitWorkModal: React.FC<SubmitWorkModalProps> = ({
         while (n--) {
           u8arr[n] = bstr.charCodeAt(n);
         }
-        const blob = new Blob([u8arr], { type: mime });
-        setPendingImageFile(blob);
+        const rawBlob = new Blob([u8arr], { type: mime });
+        const compressedBlob = await compressImageUnderMaxBytes(
+          rawBlob,
+          MAX_IMAGE_UPLOAD_BYTES,
+          1280
+        );
+        const compressedDataUrl = await blobToDataUrl(compressedBlob);
+
+        if (cancelled) return;
+        setPendingImageFile(compressedBlob);
+        setCompressedInfo(`${Math.round(compressedBlob.size / 1024)} KB (≤ 300 KB)`);
+        const newAttachment: AttachmentItem = {
+          id: 'att_' + Date.now(),
+          name: `ภาพถ่ายจากกล้อง_${new Date().toLocaleTimeString('th-TH')}.jpg`,
+          type: 'image',
+          url: compressedDataUrl,
+        };
+        setAttachments((prev) => [...prev, newAttachment]);
       } catch (e) {
-        console.error('Failed to convert camera snapshot to blob', e);
+        console.error('Failed to process camera snapshot', e);
+      } finally {
+        if (!cancelled) {
+          setIsCompressing(false);
+          onClearCapturedPhoto();
+        }
       }
-      onClearCapturedPhoto();
-    }
+    };
+
+    processCameraCapture();
+    return () => {
+      cancelled = true;
+    };
   }, [cameraCapturedPhoto, onClearCapturedPhoto]);
 
   if (!isOpen || !assignment || !activeStudent) return null;
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>, type: 'image' | 'doc') => {
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>, type: 'image' | 'doc') => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
 
     if (type === 'image') {
-      setPendingImageFile(files[0]);
-    }
-
-    Array.from(files).forEach((file) => {
-      const reader = new FileReader();
-      reader.onload = (event) => {
-        if (event.target?.result) {
+      setIsCompressing(true);
+      setValidationError('');
+      try {
+        const fileList = Array.from(files);
+        for (let i = 0; i < fileList.length; i++) {
+          const file = fileList[i];
+          const compressedBlob = await compressImageUnderMaxBytes(
+            file,
+            MAX_IMAGE_UPLOAD_BYTES,
+            1280
+          );
+          if (i === 0) {
+            setPendingImageFile(compressedBlob);
+            setCompressedInfo(`${Math.round(compressedBlob.size / 1024)} KB (≤ 300 KB)`);
+          }
+          const compressedDataUrl = await blobToDataUrl(compressedBlob);
           const newAttachment: AttachmentItem = {
             id: 'att_' + Math.random().toString(36).substring(2, 9),
             name: file.name,
-            type: type,
-            url: event.target.result as string,
+            type: 'image',
+            url: compressedDataUrl,
           };
           setAttachments((prev) => [...prev, newAttachment]);
         }
-      };
-      reader.readAsDataURL(file);
-    });
+      } catch (err: any) {
+        setValidationError('ไม่สามารถย่อขนาดรูปภาพได้: ' + (err?.message || ''));
+      } finally {
+        setIsCompressing(false);
+      }
+    } else {
+      Array.from(files).forEach((file) => {
+        const reader = new FileReader();
+        reader.onload = (event) => {
+          if (event.target?.result) {
+            const newAttachment: AttachmentItem = {
+              id: 'att_' + Math.random().toString(36).substring(2, 9),
+              name: file.name,
+              type: 'doc',
+              url: event.target.result as string,
+            };
+            setAttachments((prev) => [...prev, newAttachment]);
+          }
+        };
+        reader.readAsDataURL(file);
+      });
+    }
 
-    // Reset input value so same file can be selected again
     e.target.value = '';
   };
 
@@ -146,7 +203,7 @@ export const SubmitWorkModal: React.FC<SubmitWorkModalProps> = ({
     try {
       await onSubmit({
         assignmentId: assignment.id,
-        studentId: activeStudent.id,
+        studentId: String(activeStudent.id).trim(),
         url: url.trim(),
         attachments: attachments,
         comment: comment.trim(),
@@ -177,7 +234,7 @@ export const SubmitWorkModal: React.FC<SubmitWorkModalProps> = ({
             <span className="text-[11px] font-bold uppercase text-sky-700 bg-sky-100 px-2.5 py-0.5 rounded-md">
               {subject?.name || 'ทั่วไป'}
             </span>
-            <span className="text-xs text-slate-500 font-mono">({subject?.code})</span>
+            <span className="text-xs text-slate-500 font-mono">({subject?.code || '-'})</span>
           </div>
           <h3 className="text-lg font-bold text-slate-900 mt-1">{assignment.title}</h3>
           <p className="text-xs text-slate-500 mt-0.5">
@@ -228,9 +285,16 @@ export const SubmitWorkModal: React.FC<SubmitWorkModalProps> = ({
 
           {/* Attachment Controls */}
           <div className="space-y-2">
-            <label className="block text-xs font-bold text-slate-700">
-              แนบไฟล์เอกสาร หรือ รูปภาพถ่ายผลงาน:
-            </label>
+            <div className="flex items-center justify-between">
+              <label className="block text-xs font-bold text-slate-700">
+                แนบไฟล์เอกสาร หรือ รูปภาพถ่ายผลงาน:
+              </label>
+              {compressedInfo && (
+                <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
+                  ย่อภาพแล้ว: {compressedInfo}
+                </span>
+              )}
+            </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               {/* Doc Upload */}
               <label className="flex items-center justify-center p-3 border-2 border-dashed border-sky-300 hover:border-sky-500 bg-sky-50/50 hover:bg-sky-50 rounded-xl cursor-pointer text-xs font-bold text-sky-700 transition gap-2 group">
@@ -248,7 +312,7 @@ export const SubmitWorkModal: React.FC<SubmitWorkModalProps> = ({
               <div className="flex gap-1.5">
                 <label className="flex-grow flex items-center justify-center p-3 border-2 border-dashed border-amber-300 hover:border-amber-500 bg-amber-50/50 hover:bg-amber-50 rounded-xl cursor-pointer text-xs font-bold text-amber-800 transition gap-1.5 group">
                   <ImageIcon className="w-5 h-5 text-amber-600 group-hover:scale-110 transition" />
-                  <span>📷 แนบรูปภาพ</span>
+                  <span>{isCompressing ? 'กำลังย่อภาพ...' : '📷 แนบรูปภาพ (≤300KB)'}</span>
                   <input
                     type="file"
                     accept="image/*"
@@ -336,13 +400,13 @@ export const SubmitWorkModal: React.FC<SubmitWorkModalProps> = ({
           <div className="pt-2">
             <button
               type="submit"
-              disabled={isSubmitting}
+              disabled={isSubmitting || isCompressing}
               className="w-full py-3 bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white font-bold rounded-xl shadow-lg transition flex items-center justify-center gap-2 text-sm"
             >
               {isSubmitting ? (
                 <>
                   <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></div>
-                  <span>กำลังย่อขนาดภาพ (Canvas API) & บันทึกลง Firebase...</span>
+                  <span>กำลังย่อขนาดภาพ (≤300KB) & บันทึกลง Firebase...</span>
                 </>
               ) : (
                 <>

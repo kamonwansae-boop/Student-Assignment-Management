@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Search,
   IdCard,
@@ -16,18 +16,24 @@ import {
   ExternalLink,
   Edit3,
   Send,
+  RefreshCw,
 } from 'lucide-react';
 import { Assignment, AttachmentItem, Student, Subject, Submission } from '../../types';
 import { formatThaiDateTime, getAssignmentsForStudent, isAssignmentLate } from '../../utils/assignmentLogic';
 import { SubmitWorkModal } from './SubmitWorkModal';
+import { fetchSampleStudentIdOnce, normalizeStudentId } from '../../firebase';
 
 interface StudentViewProps {
-  students: Student[];
   subjects: Subject[];
   assignments: Assignment[];
   submissions: Submission[];
   activeStudent: Student | null;
-  onSelectStudent: (student: Student | null) => void;
+  studentLoginError: string | null;
+  isLoadingStudent: boolean;
+  isLoadingHistory: boolean;
+  hasLoadedHistory: boolean;
+  onSearchStudentById: (studentId: string) => Promise<void> | void;
+  onLoadSubmissionHistory: (studentId: string, forceRefresh?: boolean) => Promise<void> | void;
   onSubmitWork: (submission: {
     assignmentId: string;
     studentId: string;
@@ -43,12 +49,16 @@ interface StudentViewProps {
 }
 
 export const StudentView: React.FC<StudentViewProps> = ({
-  students,
   subjects,
   assignments,
   submissions,
   activeStudent,
-  onSelectStudent,
+  studentLoginError,
+  isLoadingStudent,
+  isLoadingHistory,
+  hasLoadedHistory,
+  onSearchStudentById,
+  onLoadSubmissionHistory,
   onSubmitWork,
   onOpenCamera,
   cameraCapturedPhoto,
@@ -58,44 +68,53 @@ export const StudentView: React.FC<StudentViewProps> = ({
   const [searchInput, setSearchInput] = useState(activeStudent ? activeStudent.id : '');
   const [activeTab, setActiveTab] = useState<'assigned' | 'submitted'>('assigned');
   const [historySearch, setHistorySearch] = useState('');
-  const [searchNotFound, setSearchNotFound] = useState(false);
+  const [localError, setLocalError] = useState<string | null>(null);
 
   // Modal state
   const [selectedAssignmentForSubmit, setSelectedAssignmentForSubmit] = useState<Assignment | null>(null);
 
-  // Auto-fill and sync input when activeStudent changes (e.g. from ?student_id= URL parameter)
-  React.useEffect(() => {
+  // Sync input box when activeStudent changes (e.g. from ?student_id= URL param)
+  useEffect(() => {
     if (activeStudent) {
-      setSearchInput(activeStudent.id);
-      setSearchNotFound(false);
+      setSearchInput(normalizeStudentId(activeStudent.id));
+      setLocalError(null);
     }
   }, [activeStudent]);
 
-  const handleSearchLogin = (idToSearch?: string) => {
-    const q = (idToSearch || searchInput).trim();
-    if (!q) return;
+  const handleSearchLogin = async (rawOverrideId?: string) => {
+    const cleanId = normalizeStudentId(rawOverrideId !== undefined ? rawOverrideId : searchInput);
+    if (!cleanId) {
+      setLocalError('กรุณากรอกเลขประจำตัวนักเรียนก่อนค้นหา');
+      return;
+    }
+    setLocalError(null);
+    setSearchInput(cleanId);
+    setActiveTab('assigned');
+    await onSearchStudentById(cleanId);
+  };
 
-    const found = students.find((s) => s.id === q);
-    if (found) {
-      onSelectStudent(found);
-      setSearchNotFound(false);
-      setSearchInput(found.id);
-    } else {
-      setSearchNotFound(true);
+  const handleSimulateQR = async () => {
+    const sampleId = await fetchSampleStudentIdOnce();
+    const targetId = sampleId || '05346';
+    setSearchInput(targetId);
+    await handleSearchLogin(targetId);
+  };
+
+  const handleTabSwitch = (tab: 'assigned' | 'submitted') => {
+    setActiveTab(tab);
+    if (tab === 'submitted' && activeStudent && !hasLoadedHistory) {
+      onLoadSubmissionHistory(normalizeStudentId(activeStudent.id), false);
     }
   };
 
-  const handleSimulateQR = () => {
-    if (students.length === 0) return;
-    const random = students[Math.floor(Math.random() * students.length)];
-    setSearchInput(random.id);
-    handleSearchLogin(random.id);
-  };
-
-  // Student specific data
-  const studentAssignments = getAssignmentsForStudent(activeStudent, assignments, subjects);
+  // Student specific data (strictly empty when activeStudent is null)
+  const studentAssignments = activeStudent
+    ? getAssignmentsForStudent(activeStudent, assignments, subjects)
+    : [];
   const studentSubmissions = activeStudent
-    ? submissions.filter((s) => s.studentId === activeStudent.id)
+    ? submissions.filter(
+        (s) => normalizeStudentId(s.studentId) === normalizeStudentId(activeStudent.id)
+      )
     : [];
 
   const pendingCount = studentAssignments.length;
@@ -114,6 +133,8 @@ export const StudentView: React.FC<StudentViewProps> = ({
     );
   });
 
+  const displayError = localError || studentLoginError;
+
   return (
     <section className="space-y-6 animate-in fade-in duration-200">
       {/* Student Authentication & Profile Header Card */}
@@ -128,42 +149,48 @@ export const StudentView: React.FC<StudentViewProps> = ({
               <div className="relative flex-grow">
                 <input
                   type="text"
+                  inputMode="text"
                   value={searchInput}
                   onChange={(e) => {
                     setSearchInput(e.target.value);
-                    setSearchNotFound(false);
+                    setLocalError(null);
                   }}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') handleSearchLogin();
                   }}
-                  placeholder="กรอกเลขประจำตัวนักเรียน (เช่น 10001, 10002, 10003)"
+                  placeholder="กรอกเลขประจำตัวนักเรียน (เช่น 05346, 07047)"
                   className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-sky-500 text-slate-800 text-sm font-medium bg-white shadow-sm"
                 />
                 <IdCard className="w-5 h-5 text-slate-400 absolute left-3 top-3" />
               </div>
               <button
                 type="button"
+                disabled={isLoadingStudent}
                 onClick={() => handleSearchLogin()}
-                className="w-full sm:w-auto px-5 py-2.5 bg-sky-600 hover:bg-sky-700 text-white rounded-xl text-xs sm:text-sm font-bold shadow-md transition flex items-center justify-center gap-2"
+                className="w-full sm:w-auto px-5 py-2.5 bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white rounded-xl text-xs sm:text-sm font-bold shadow-md transition flex items-center justify-center gap-2"
               >
                 <Search className="w-4 h-4" />
-                <span>ค้นหาข้อมูล</span>
+                <span>{isLoadingStudent ? 'กำลังค้นหา...' : 'ค้นหาข้อมูล'}</span>
               </button>
               <button
                 type="button"
+                disabled={isLoadingStudent}
                 onClick={handleSimulateQR}
-                className="w-full sm:w-auto px-4 py-2.5 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-xs sm:text-sm font-bold shadow-md transition flex items-center justify-center gap-1.5"
+                className="w-full sm:w-auto px-4 py-2.5 bg-amber-500 hover:bg-amber-600 disabled:opacity-60 text-white rounded-xl text-xs sm:text-sm font-bold shadow-md transition flex items-center justify-center gap-1.5"
                 title="จำลองการสแกน QR Code เพื่อล็อกอินทันที"
               >
                 <QrCode className="w-4 h-4" />
                 <span>สแกน QR</span>
               </button>
             </div>
-            {searchNotFound && (
-              <p className="text-xs text-rose-600 font-bold mt-1.5 flex items-center gap-1">
-                <AlertTriangle className="w-3.5 h-3.5" />
-                <span>ไม่พบรหัสนักเรียน &quot;{searchInput}&quot; ในระบบ (ลอง 10001 หรือ 10002)</span>
-              </p>
+            {displayError && (
+              <div
+                role="alert"
+                className="mt-2.5 bg-rose-50 border border-rose-200 text-rose-700 px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-2"
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600" />
+                <span>{displayError}</span>
+              </div>
             )}
           </div>
 
@@ -175,7 +202,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
             <div className="text-xs sm:text-sm">
               <div className="text-slate-500 text-xs">ข้อมูลนักเรียนปัจจุบัน:</div>
               <div className="font-bold text-slate-900 text-sm sm:text-base leading-snug">
-                {activeStudent ? activeStudent.name : 'กรุณาค้นหารหัสนักเรียน'}
+                {activeStudent ? activeStudent.name : 'ยังไม่ได้เข้าสู่ระบบ'}
               </div>
               <div className="text-sky-700 font-semibold text-xs mt-0.5">
                 {activeStudent
@@ -190,7 +217,8 @@ export const StudentView: React.FC<StudentViewProps> = ({
       {/* Student Navigation Tabs */}
       <div className="flex border-b border-slate-200/60 bg-white/70 backdrop-blur-sm p-1.5 rounded-xl shadow-sm gap-2">
         <button
-          onClick={() => setActiveTab('assigned')}
+          type="button"
+          onClick={() => handleTabSwitch('assigned')}
           className={`flex-1 py-3 px-4 rounded-lg text-xs sm:text-sm font-bold transition flex items-center justify-center gap-2 ${
             activeTab === 'assigned'
               ? 'bg-sky-600 text-white shadow-md'
@@ -204,7 +232,8 @@ export const StudentView: React.FC<StudentViewProps> = ({
           </span>
         </button>
         <button
-          onClick={() => setActiveTab('submitted')}
+          type="button"
+          onClick={() => handleTabSwitch('submitted')}
           className={`flex-1 py-3 px-4 rounded-lg text-xs sm:text-sm font-bold transition flex items-center justify-center gap-2 ${
             activeTab === 'submitted'
               ? 'bg-sky-600 text-white shadow-md'
@@ -228,18 +257,27 @@ export const StudentView: React.FC<StudentViewProps> = ({
               <span>รายการงานที่คุณต้องส่ง</span>
             </h3>
             <div className="text-xs text-slate-500">
-              {activeStudent ? `แสดงงานของระดับชั้น ${activeStudent.grade}/${activeStudent.room}` : 'กรุณาเข้าสู่ระบบนักเรียน'}
+              {activeStudent
+                ? `แสดงงานของระดับชั้น ${activeStudent.grade}/${activeStudent.room}`
+                : 'กรุณาเข้าสู่ระบบนักเรียน'}
             </div>
           </div>
 
-          {!activeStudent ? (
+          {isLoadingStudent ? (
             <div className="glass-card p-10 rounded-2xl text-center text-slate-500 space-y-3">
-              <IdCard className="w-12 h-12 mx-auto text-sky-400 animate-pulse" />
+              <div className="w-8 h-8 border-4 border-sky-500 border-t-transparent rounded-full animate-spin mx-auto"></div>
+              <p className="font-bold text-sm text-slate-700">กำลังโหลดข้อมูลนักเรียนและรายการงาน...</p>
+            </div>
+          ) : !activeStudent ? (
+            <div className="glass-card p-10 rounded-2xl text-center text-slate-500 space-y-3">
+              <IdCard className="w-12 h-12 mx-auto text-sky-400" />
               <p className="font-bold text-base text-slate-800">
-                กรุณากรอกรหัสนักเรียนด้านบนเพื่อเข้าใช้งาน
+                {displayError
+                  ? 'ไม่พบข้อมูลนักเรียน — ไม่สามารถแสดงรายการงานได้'
+                  : 'กรุณากรอกรหัสนักเรียนด้านบนเพื่อเข้าใช้งาน'}
               </p>
               <p className="text-xs text-slate-400">
-                ตัวอย่าง: 10001 (ม.1), 10002 (ม.1), 10003 (ม.4), 10004 (ม.5) หรือคลิกปุ่ม &quot;สแกน QR&quot;
+                กรุณากรอกรหัสนักเรียนให้ถูกต้อง หรือคลิกปุ่ม &quot;สแกน QR&quot; เพื่อทดสอบ
               </p>
             </div>
           ) : studentAssignments.length === 0 ? (
@@ -256,8 +294,10 @@ export const StudentView: React.FC<StudentViewProps> = ({
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
               {studentAssignments.map((assign) => {
                 const subject = subjects.find((s) => s.id === assign.subjectId);
-                const submission = submissions.find(
-                  (s) => s.assignmentId === assign.id && s.studentId === activeStudent.id
+                const submission = studentSubmissions.find(
+                  (s) =>
+                    s.assignmentId === assign.id &&
+                    normalizeStudentId(s.studentId) === normalizeStudentId(activeStudent.id)
                 );
                 const isLate = isAssignmentLate(assign.dueDate);
 
@@ -274,7 +314,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
                     <div className="space-y-3">
                       <div className="flex items-center justify-between">
                         <span className="text-[11px] font-bold text-sky-700 bg-sky-100 px-2.5 py-0.5 rounded-lg">
-                          {subject?.name || 'ทั่วไป'} ({subject?.code || ''}{roomBadge})
+                          {subject?.name || 'ทั่วไป'} ({subject?.code || assign.targetClass || ''}{roomBadge})
                         </span>
 
                         {submission ? (
@@ -359,7 +399,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
         </div>
       )}
 
-      {/* TAB 2: Submitted Works & Real-time Status Check */}
+      {/* TAB 2: Submitted Works & History Check */}
       {activeTab === 'submitted' && (
         <div className="space-y-4">
           <div className="glass-card rounded-2xl p-5 shadow-lg space-y-4">
@@ -368,15 +408,31 @@ export const StudentView: React.FC<StudentViewProps> = ({
                 <CheckCircle2 className="w-5 h-5 text-emerald-600" />
                 <span>ตรวจสอบสถานะการส่งงาน & คะแนน</span>
               </h3>
-              <div className="relative w-full sm:w-64">
-                <input
-                  type="text"
-                  value={historySearch}
-                  onChange={(e) => setHistorySearch(e.target.value)}
-                  placeholder="ค้นหาชื่องาน/วิชา..."
-                  className="w-full pl-9 pr-3 py-1.5 text-xs rounded-lg border border-slate-300 focus:ring-2 focus:ring-sky-500 bg-white"
-                />
-                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
+              <div className="flex items-center gap-2 w-full sm:w-auto">
+                {activeStudent && (
+                  <button
+                    type="button"
+                    disabled={isLoadingHistory}
+                    onClick={() =>
+                      onLoadSubmissionHistory(normalizeStudentId(activeStudent.id), true)
+                    }
+                    className="px-3 py-1.5 text-xs font-bold rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 inline-flex items-center gap-1.5 shrink-0"
+                    title="รีเฟรชประวัติการส่งงาน"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isLoadingHistory ? 'animate-spin' : ''}`} />
+                    <span>รีเฟรช</span>
+                  </button>
+                )}
+                <div className="relative flex-grow sm:w-64">
+                  <input
+                    type="text"
+                    value={historySearch}
+                    onChange={(e) => setHistorySearch(e.target.value)}
+                    placeholder="ค้นหาชื่องาน/วิชา..."
+                    className="w-full pl-9 pr-3 py-1.5 text-xs rounded-lg border border-slate-300 focus:ring-2 focus:ring-sky-500 bg-white"
+                  />
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
+                </div>
               </div>
             </div>
 
@@ -399,6 +455,12 @@ export const StudentView: React.FC<StudentViewProps> = ({
                         กรุณากรอกรหัสนักเรียนเพื่อดูประวัติการส่งงาน
                       </td>
                     </tr>
+                  ) : isLoadingHistory ? (
+                    <tr>
+                      <td colSpan={5} className="p-8 text-center text-slate-500 font-semibold">
+                        กำลังดึงประวัติการส่งงานของคุณ...
+                      </td>
+                    </tr>
                   ) : filteredSubmissions.length === 0 ? (
                     <tr>
                       <td colSpan={5} className="p-8 text-center text-slate-400">
@@ -407,15 +469,19 @@ export const StudentView: React.FC<StudentViewProps> = ({
                     </tr>
                   ) : (
                     filteredSubmissions.map((sub) => {
-                      const assign = assignments.find((a) => a.id === sub.assignmentId);
+                      const assign = assignments.find(
+                        (a) => a.id === sub.assignmentId || (sub.title && a.title === sub.title)
+                      );
                       const subject = subjects.find((s) => s.id === assign?.subjectId);
 
                       return (
                         <tr key={sub.id} className="hover:bg-slate-50 transition">
                           <td className="p-3.5">
-                            <div className="font-bold text-slate-900">{assign?.title || '-'}</div>
+                            <div className="font-bold text-slate-900">
+                              {assign?.title || sub.title || '-'}
+                            </div>
                             <div className="text-xs text-sky-700 font-medium">
-                              {subject?.name} ({subject?.code})
+                              {subject?.name || '-'} ({subject?.code || '-'})
                             </div>
                             {sub.comment && (
                               <div className="text-[11px] text-slate-500 mt-0.5 italic">
@@ -428,6 +494,20 @@ export const StudentView: React.FC<StudentViewProps> = ({
                           </td>
                           <td className="p-3.5">
                             <div className="flex flex-wrap items-center gap-1.5">
+                              {sub.fileUrl && (
+                                <button
+                                  type="button"
+                                  onClick={() => onPreviewImage(sub.fileUrl!)}
+                                  className="cursor-pointer hover:opacity-80"
+                                  title="ดูภาพผลงานที่ส่ง"
+                                >
+                                  <img
+                                    src={sub.fileUrl}
+                                    alt="ภาพผลงาน"
+                                    className="w-8 h-8 object-cover rounded border border-sky-200"
+                                  />
+                                </button>
+                              )}
                               {sub.url && (
                                 <a
                                   href={sub.url}
@@ -525,10 +605,10 @@ export const StudentView: React.FC<StudentViewProps> = ({
           }
           activeStudent={activeStudent}
           existingSubmission={
-            submissions.find(
+            studentSubmissions.find(
               (s) =>
                 s.assignmentId === selectedAssignmentForSubmit.id &&
-                s.studentId === activeStudent?.id
+                normalizeStudentId(s.studentId) === normalizeStudentId(activeStudent?.id)
             ) || null
           }
           onSubmit={onSubmitWork}

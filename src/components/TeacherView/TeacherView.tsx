@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ShieldCheck,
   Lock,
@@ -9,7 +9,6 @@ import {
   Book,
   Users,
   Settings,
-  CircleDot,
 } from 'lucide-react';
 import { AppSettings, Assignment, Student, Subject, Submission, TeacherMenu } from '../../types';
 import { DashboardTab } from './DashboardTab';
@@ -30,7 +29,14 @@ interface TeacherViewProps {
   subjects: Subject[];
   students: Student[];
   assignments: Assignment[];
-  submissions: Submission[];
+  pendingSubmissions: Submission[];
+  reportSubmissions: Submission[];
+  isLoadingPending: boolean;
+  hasMorePending: boolean;
+  isLoadingReports: boolean;
+  onLoadTeacherBaseData: () => Promise<void> | void;
+  onLoadPendingSubmissions: (reset?: boolean) => Promise<void> | void;
+  onLoadReportSubmissions: () => Promise<void> | void;
   onLockTeacherView: () => void;
   onSaveAssignment: (data: {
     id?: string;
@@ -52,8 +58,13 @@ interface TeacherViewProps {
     number: number;
   }) => void;
   onDeleteStudent: (id: string) => void;
-  onSaveGrades: (updates: Array<{ submissionId: string; score: number }>) => void;
-  onGradeAndDelete?: (docId: string, filePath: string, score: number, submissionId: string) => Promise<void>;
+  onSaveGrades: (updates: Array<{ submissionId: string; score: number }>) => Promise<void> | void;
+  onGradeAndDelete: (
+    docId: string,
+    filePath: string,
+    score: number,
+    submissionId: string
+  ) => Promise<void>;
   onSaveSettings: (newSettings: AppSettings) => void;
   onPreviewImage: (url: string) => void;
 }
@@ -63,7 +74,14 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   subjects,
   students,
   assignments,
-  submissions,
+  pendingSubmissions,
+  reportSubmissions,
+  isLoadingPending,
+  hasMorePending,
+  isLoadingReports,
+  onLoadTeacherBaseData,
+  onLoadPendingSubmissions,
+  onLoadReportSubmissions,
   onLockTeacherView,
   onSaveAssignment,
   onDeleteAssignment,
@@ -90,6 +108,12 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
 
   const [qrModalStudent, setQrModalStudent] = useState<Student | null>(null);
   const [isAppsScriptModalOpen, setIsAppsScriptModalOpen] = useState(false);
+
+  // One-time fetch of students, subjects, and assignments when TeacherView mounts
+  useEffect(() => {
+    onLoadTeacherBaseData();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   return (
     <section className="space-y-6 animate-in fade-in duration-200">
@@ -120,13 +144,13 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
           </div>
         </div>
 
-        {/* Sync status badge */}
+        {/* Quota-safe mode badge */}
         <div className="flex items-center space-x-2 bg-slate-100/90 px-3 py-1.5 rounded-lg border border-slate-200 self-start md:self-auto">
-          <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse"></span>
+          <span className="w-2.5 h-2.5 rounded-full bg-emerald-500"></span>
           <span className="text-xs font-semibold text-slate-700">
             {settings.googleSheetUrl
-              ? 'เชื่อมต่อ Google Sheet & Cloud Firestore ซิงค์ทุกอุปกรณ์'
-              : 'ฐานข้อมูล Cloud Firestore ซิงค์ทุกอุปกรณ์ (เปิดเครื่องไหนข้อมูลไม่หาย)'}
+              ? 'เชื่อมต่อ Google Sheet & Cloud Firestore'
+              : 'ฐานข้อมูล Cloud Firestore (โหมดประหยัดโควต้า One-time Fetch)'}
           </span>
         </div>
       </div>
@@ -221,9 +245,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
       {/* Teacher Content Tabs */}
       {currentMenu === 'dashboard' && (
         <DashboardTab
-          students={students}
           assignments={assignments}
-          submissions={submissions}
           subjects={subjects}
           onOpenNewAssignment={() => {
             setAssignmentToEdit(null);
@@ -253,7 +275,10 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
           subjects={subjects}
           assignments={assignments}
           students={students}
-          submissions={submissions}
+          pendingSubmissions={pendingSubmissions}
+          isLoadingPending={isLoadingPending}
+          hasMorePending={hasMorePending}
+          onLoadPendingSubmissions={onLoadPendingSubmissions}
           onSaveGrades={onSaveGrades}
           onGradeAndDelete={onGradeAndDelete}
           onPreviewImage={onPreviewImage}
@@ -262,10 +287,12 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
 
       {currentMenu === 'reports' && (
         <ReportsTab
-          submissions={submissions}
+          submissions={reportSubmissions}
           students={students}
           assignments={assignments}
           subjects={subjects}
+          onLoadReportSubmissions={onLoadReportSubmissions}
+          isLoadingReports={isLoadingReports}
         />
       )}
 
