@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect } from 'react';
 import {
   Users,
   FolderOpen,
@@ -9,77 +9,36 @@ import {
 } from 'lucide-react';
 import { Assignment, Subject } from '../../types';
 import { formatThaiDateTime } from '../../utils/assignmentLogic';
-import {
-  fetchDashboardCountsServer,
-  fetchRecentAssignmentsLimit5,
-} from '../../firebase';
+
+export interface DashboardCounts {
+  totalStudents: number;
+  totalAssignments: number;
+  totalSubmitted: number;
+  totalPending: number;
+}
 
 interface DashboardTabProps {
-  assignments: Assignment[];
+  counts: DashboardCounts;
+  recentAssignments: Assignment[];
+  isLoading: boolean;
   subjects: Subject[];
+  onLoadDashboardData: () => Promise<void> | void;
   onOpenNewAssignment: () => void;
 }
 
 export const DashboardTab: React.FC<DashboardTabProps> = ({
-  assignments,
+  counts,
+  recentAssignments,
+  isLoading,
   subjects,
+  onLoadDashboardData,
   onOpenNewAssignment,
 }) => {
-  const [counts, setCounts] = useState({
-    totalStudents: 0,
-    totalAssignments: 0,
-    totalSubmitted: 0,
-    totalPending: 0,
-  });
-  const [recentAssignments, setRecentAssignments] = useState<Assignment[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
-  const initialCountSnapshotRef = useRef<number | null>(null);
-
-  // Strictly runs ONCE on mount: 4 getCountFromServer() calls + 1 limit(5) query
+  // Strictly triggers one-time load (guarded by ref in App.tsx so tab switching never re-reads Firestore)
   useEffect(() => {
-    let mounted = true;
-    const loadDashboard = async () => {
-      setIsLoading(true);
-      try {
-        const [serverCounts, latestFive] = await Promise.all([
-          fetchDashboardCountsServer(),
-          fetchRecentAssignmentsLimit5(),
-        ]);
-        if (!mounted) return;
-        setCounts(serverCounts);
-        setRecentAssignments(latestFive);
-        initialCountSnapshotRef.current = assignments.length;
-      } finally {
-        if (mounted) setIsLoading(false);
-      }
-    };
-    loadDashboard();
-    return () => {
-      mounted = false;
-    };
+    onLoadDashboardData();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  // Sync newly added assignment directly in state without re-fetching Firestore
-  useEffect(() => {
-    if (initialCountSnapshotRef.current === null) return;
-    if (assignments.length === 0) return;
-    const latestFromState = assignments[0];
-    if (!latestFromState) return;
-
-    setRecentAssignments((prev) => {
-      const exists = prev.some((a) => a.id === latestFromState.id);
-      if (exists) {
-        return prev.map((a) => (a.id === latestFromState.id ? latestFromState : a));
-      }
-      if (assignments.length > initialCountSnapshotRef.current!) {
-        initialCountSnapshotRef.current = assignments.length;
-        setCounts((c) => ({ ...c, totalAssignments: c.totalAssignments + 1 }));
-        return [latestFromState, ...prev].slice(0, 5);
-      }
-      return prev;
-    });
-  }, [assignments]);
 
   return (
     <div className="space-y-6">

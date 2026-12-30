@@ -4,7 +4,7 @@ import { AppSettings } from '../../types';
 
 interface SettingsTabProps {
   settings: AppSettings;
-  onSaveSettings: (newSettings: AppSettings) => void;
+  onSaveSettings: (newSettings: AppSettings) => Promise<void>;
   onOpenAppsScriptHelp: () => void;
 }
 
@@ -19,6 +19,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const [googleSheetUrl, setGoogleSheetUrl] = useState(settings.googleSheetUrl);
   const [logoPreview, setLogoPreview] = useState<string | null>(settings.schoolLogo);
   const [savedSuccess, setSavedSuccess] = useState(false);
+  const [isLoading, setIsLoading] = useState(false);
 
   const handleLogoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -33,17 +34,25 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    onSaveSettings({
-      schoolName: schoolName.trim(),
-      teacherName: teacherName.trim(),
-      googleSheetUrl: googleSheetUrl.trim(),
-      schoolLogo: logoPreview,
-      adminPassword: adminPassword.trim() ? adminPassword.trim() : settings.adminPassword,
-    });
-    setSavedSuccess(true);
-    setTimeout(() => setSavedSuccess(false), 2500);
+    if (isLoading) return;
+    setIsLoading(true);
+    try {
+      await onSaveSettings({
+        schoolName: schoolName.trim(),
+        teacherName: teacherName.trim(),
+        googleSheetUrl: googleSheetUrl.trim(),
+        schoolLogo: logoPreview,
+        adminPassword: adminPassword.trim() ? adminPassword.trim() : settings.adminPassword,
+      });
+      setSavedSuccess(true);
+      setTimeout(() => setSavedSuccess(false), 2500);
+    } catch {
+      // Error toast already displayed by App.tsx
+    } finally {
+      setIsLoading(false);
+    }
   };
 
   return (
@@ -158,10 +167,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         <div className="pt-2">
           <button
             type="submit"
-            className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl shadow-lg transition flex items-center justify-center gap-2 text-sm"
+            disabled={isLoading}
+            className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 disabled:cursor-not-allowed text-white font-bold rounded-xl shadow-lg transition flex items-center justify-center gap-2 text-sm"
           >
             <Save className="w-4 h-4" />
-            <span>บันทึกการตั้งค่าระบบ</span>
+            <span>{isLoading ? 'กำลังบันทึกการตั้งค่า...' : 'บันทึกการตั้งค่าระบบ'}</span>
           </button>
         </div>
       </form>

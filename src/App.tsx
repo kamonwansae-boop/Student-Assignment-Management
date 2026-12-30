@@ -21,7 +21,9 @@ import {
   submitWork,
   gradeAndDelete,
   normalizeStudentId,
-  ensureSchemaAndGetSettings,
+  fetchSettingsOnce,
+  fetchDashboardCountsServer,
+  fetchRecentAssignmentsLimit5,
   fetchStudentById,
   fetchSubjectsOnce,
   fetchAssignmentsByTargetClass,
@@ -62,11 +64,24 @@ export default function App() {
   const [hasMorePending, setHasMorePending] = useState<boolean>(false);
   const [isLoadingPending, setIsLoadingPending] = useState<boolean>(false);
 
+  // Teacher Dashboard cached state (strictly loaded ONCE per session)
+  const [dashboardCounts, setDashboardCounts] = useState({
+    totalStudents: 0,
+    totalAssignments: 0,
+    totalSubmitted: 0,
+    totalPending: 0,
+  });
+  const [recentAssignments, setRecentAssignments] = useState<Assignment[]>([]);
+  const [isLoadingDashboard, setIsLoadingDashboard] = useState<boolean>(false);
+
   const [reportSubmissions, setReportSubmissions] = useState<Submission[]>([]);
   const [isLoadingReports, setIsLoadingReports] = useState<boolean>(false);
 
   const hasLoadedTeacherBaseRef = useRef<boolean>(false);
+  const hasLoadedDashboardRef = useRef<boolean>(false);
+  const hasLoadedPendingRef = useRef<boolean>(false);
   const hasLoadedReportsRef = useRef<boolean>(false);
+  const inFlightWritesRef = useRef<Set<string>>(new Set());
 
   // App Role
   const [currentRole, setCurrentRole] = useState<Role>('student');
@@ -177,7 +192,7 @@ export default function App() {
 
     const bootstrap = async () => {
       const [loadedSettings, loadedSubjects] = await Promise.all([
-        ensureSchemaAndGetSettings(),
+        fetchSettingsOnce(),
         fetchSubjectsOnce(),
       ]);
 
@@ -296,9 +311,31 @@ export default function App() {
     }
   }, []);
 
-  // Teacher Grading Tab: Query pending submissions with limit(20)
+  // Teacher Dashboard: One-time load of 4 getCountFromServer() + limit(5)
+  const handleLoadDashboardData = useCallback(async () => {
+    if (hasLoadedDashboardRef.current) return;
+    hasLoadedDashboardRef.current = true;
+    setIsLoadingDashboard(true);
+    try {
+      const [serverCounts, latestFive] = await Promise.all([
+        fetchDashboardCountsServer(),
+        fetchRecentAssignmentsLimit5(),
+      ]);
+      setDashboardCounts(serverCounts);
+      setRecentAssignments(latestFive);
+    } catch (err) {
+      hasLoadedDashboardRef.current = false;
+      console.error('Failed to load dashboard data:', err);
+    } finally {
+      setIsLoadingDashboard(false);
+    }
+  }, []);
+
+  // Teacher Grading Tab: Query pending submissions with limit(20) (cached on revisit)
   const handleLoadPendingSubmissions = useCallback(
     async (reset: boolean = true) => {
+      if (reset && hasLoadedPendingRef.current) return;
+      if (reset) hasLoadedPendingRef.current = true;
       setIsLoadingPending(true);
       try {
         const cursor = reset ? null : lastPendingDoc;
@@ -311,6 +348,9 @@ export default function App() {
         });
         setLastPendingDoc(result.lastDoc);
         setHasMorePending(result.hasMore);
+      } catch (err) {
+        if (reset) hasLoadedPendingRef.current = false;
+        console.error('Failed to load pending submissions:', err);
       } finally {
         setIsLoadingPending(false);
       }
@@ -444,6 +484,16 @@ export default function App() {
       );
       return [submissionRecord, ...filtered];
     });
+    if (hasLoadedPendingRef.current) {
+      setPendingSubmissions((prev) => [submissionRecord, ...prev]);
+    }
+    if (hasLoadedDashboardRef.current) {
+      setDashboardCounts((c) => ({
+        ...c,
+        totalSubmitted: c.totalSubmitted + 1,
+        totalPending: c.totalPending + 1,
+      }));
+    }
 
     showToast(
       uploadedFileUrl
@@ -469,8 +519,8 @@ export default function App() {
     }
   };
 
-  // Teacher Handlers: Assignments (Update state directly — zero re-fetch)
-  const handleSaveAssignment = (data: {
+  // Teacher Handlers: Assignments (Await write + lock duplicates + update state directly — zero re-fetch)
+  const handleSaveAssignment = async (data: {
     id?: string;
     title: string;
     subjectId: string;
@@ -478,97 +528,159 @@ export default function App() {
     materialUrl?: string;
     dueDate: string;
   }) => {
-    const subj = subjects.find((s) => s.id === data.subjectId);
-    const targetClass = subj?.grade || 'ม.1';
-    const targetRoom = subj?.room || 'ALL';
+    const lockKey = data.id ? `save-assignment:${data.id}` : 'save-assignment:new';
+    if (inFlightWritesRef.current.has(lockKey)) return;
+    inFlightWritesRef.current.add(lockKey);
 
-    if (data.id) {
-      const existing = assignments.find((a) => a.id === data.id);
-      const updated: Assignment = {
-        id: data.id,
-        title: data.title,
-        subjectId: data.subjectId,
-        targetClass,
-        targetRoom,
-        maxScore: data.maxScore,
-        materialUrl: data.materialUrl,
-        dueDate: data.dueDate,
-        createdAt: existing?.createdAt || new Date().toISOString(),
-      };
-      setAssignments((prev) => prev.map((a) => (a.id === data.id ? updated : a)));
-      setStudentAssignments((prev) => prev.map((a) => (a.id === data.id ? updated : a)));
-      saveAssignmentToFirestore(updated).catch(console.error);
-      showToast('อัปเดตงานที่มอบหมายเรียบร้อย');
-    } else {
-      const newAssign: Assignment = {
-        id: 'ASN_' + Date.now(),
-        title: data.title,
-        subjectId: data.subjectId,
-        targetClass,
-        targetRoom,
-        maxScore: data.maxScore,
-        materialUrl: data.materialUrl,
-        dueDate: data.dueDate,
-        createdAt: new Date().toISOString(),
-      };
-      setAssignments((prev) => [newAssign, ...prev]);
-      if (activeStudent && targetClass === activeStudent.grade) {
-        setStudentAssignments((prev) => [newAssign, ...prev]);
+    try {
+      const subj = subjects.find((s) => s.id === data.subjectId);
+      const targetClass = subj?.grade || 'ม.1';
+      const targetRoom = subj?.room || 'ALL';
+
+      if (data.id) {
+        const existing = assignments.find((a) => a.id === data.id);
+        const updated: Assignment = {
+          id: data.id,
+          title: data.title,
+          subjectId: data.subjectId,
+          targetClass,
+          targetRoom,
+          maxScore: data.maxScore,
+          materialUrl: data.materialUrl,
+          dueDate: data.dueDate,
+          createdAt: existing?.createdAt || new Date().toISOString(),
+        };
+        await saveAssignmentToFirestore(updated);
+        setAssignments((prev) => prev.map((a) => (a.id === data.id ? updated : a)));
+        setStudentAssignments((prev) => prev.map((a) => (a.id === data.id ? updated : a)));
+        if (hasLoadedDashboardRef.current) {
+          setRecentAssignments((prev) => prev.map((a) => (a.id === data.id ? updated : a)));
+        }
+        showToast('อัปเดตงานที่มอบหมายเรียบร้อย');
+      } else {
+        const newAssign: Assignment = {
+          id: 'ASN_' + Date.now(),
+          title: data.title,
+          subjectId: data.subjectId,
+          targetClass,
+          targetRoom,
+          maxScore: data.maxScore,
+          materialUrl: data.materialUrl,
+          dueDate: data.dueDate,
+          createdAt: new Date().toISOString(),
+        };
+        await saveAssignmentToFirestore({ ...newAssign, createdAt: undefined });
+        setAssignments((prev) => [newAssign, ...prev]);
+        if (activeStudent && targetClass === activeStudent.grade) {
+          setStudentAssignments((prev) => [newAssign, ...prev]);
+        }
+        if (hasLoadedDashboardRef.current) {
+          setDashboardCounts((c) => ({ ...c, totalAssignments: c.totalAssignments + 1 }));
+          setRecentAssignments((prev) => [newAssign, ...prev].slice(0, 5));
+        }
+        showToast('สร้างงานที่มอบหมายใหม่เรียบร้อย');
       }
-      saveAssignmentToFirestore({ ...newAssign, createdAt: undefined }).catch(console.error);
-      showToast('สร้างงานที่มอบหมายใหม่เรียบร้อย');
+    } catch (err: any) {
+      console.error('Failed to save assignment:', err);
+      showToast('เกิดข้อผิดพลาดในการบันทึกงาน: ' + (err?.message || ''));
+      throw err;
+    } finally {
+      inFlightWritesRef.current.delete(lockKey);
     }
   };
 
-  const handleDeleteAssignment = (id: string) => {
-    setAssignments((prev) => prev.filter((a) => a.id !== id));
-    setStudentAssignments((prev) => prev.filter((a) => a.id !== id));
-    setPendingSubmissions((prev) => prev.filter((s) => s.assignmentId !== id));
-    deleteAssignmentFromFirestore(id).catch(console.error);
-    showToast('ลบรายการงานออกจากระบบเรียบร้อย');
+  const handleDeleteAssignment = async (id: string) => {
+    const lockKey = `delete-assignment:${id}`;
+    if (inFlightWritesRef.current.has(lockKey)) return;
+    inFlightWritesRef.current.add(lockKey);
+
+    try {
+      await deleteAssignmentFromFirestore(id);
+      setAssignments((prev) => prev.filter((a) => a.id !== id));
+      setStudentAssignments((prev) => prev.filter((a) => a.id !== id));
+      setPendingSubmissions((prev) => prev.filter((s) => s.assignmentId !== id));
+      if (hasLoadedDashboardRef.current) {
+        setDashboardCounts((c) => ({
+          ...c,
+          totalAssignments: Math.max(0, c.totalAssignments - 1),
+        }));
+        setRecentAssignments((prev) => prev.filter((a) => a.id !== id));
+      }
+      showToast('ลบรายการงานออกจากระบบเรียบร้อย');
+    } catch (err: any) {
+      console.error('Failed to delete assignment:', err);
+      showToast('เกิดข้อผิดพลาดในการลบงาน: ' + (err?.message || ''));
+      throw err;
+    } finally {
+      inFlightWritesRef.current.delete(lockKey);
+    }
   };
 
-  // Teacher Handlers: Subjects (Update state directly — zero re-fetch)
-  const handleSaveSubject = (data: {
+  // Teacher Handlers: Subjects (Await write + lock duplicates + update state directly — zero re-fetch)
+  const handleSaveSubject = async (data: {
     id?: string;
     code: string;
     name: string;
     grade: string;
     room: string;
   }) => {
-    if (data.id) {
-      const updated: Subject = {
-        id: data.id,
-        code: data.code,
-        name: data.name,
-        grade: data.grade,
-        room: data.room,
-      };
-      setSubjects((prev) => prev.map((s) => (s.id === data.id ? updated : s)));
-      saveSubjectToFirestore(updated).catch(console.error);
-      showToast('แก้ไขข้อมูลรายวิชาเรียบร้อย');
-    } else {
-      const newSub: Subject = {
-        id: 'SUB_' + Date.now(),
-        code: data.code,
-        name: data.name,
-        grade: data.grade,
-        room: data.room,
-      };
-      setSubjects((prev) => [...prev, newSub]);
-      saveSubjectToFirestore(newSub).catch(console.error);
-      showToast('เพิ่มรายวิชาใหม่เรียบร้อย');
+    const lockKey = data.id ? `save-subject:${data.id}` : 'save-subject:new';
+    if (inFlightWritesRef.current.has(lockKey)) return;
+    inFlightWritesRef.current.add(lockKey);
+
+    try {
+      if (data.id) {
+        const updated: Subject = {
+          id: data.id,
+          code: data.code,
+          name: data.name,
+          grade: data.grade,
+          room: data.room,
+        };
+        await saveSubjectToFirestore(updated);
+        setSubjects((prev) => prev.map((s) => (s.id === data.id ? updated : s)));
+        showToast('แก้ไขข้อมูลรายวิชาเรียบร้อย');
+      } else {
+        const newSub: Subject = {
+          id: 'SUB_' + Date.now(),
+          code: data.code,
+          name: data.name,
+          grade: data.grade,
+          room: data.room,
+        };
+        await saveSubjectToFirestore(newSub);
+        setSubjects((prev) => [...prev, newSub]);
+        showToast('เพิ่มรายวิชาใหม่เรียบร้อย');
+      }
+    } catch (err: any) {
+      console.error('Failed to save subject:', err);
+      showToast('เกิดข้อผิดพลาดในการบันทึกรายวิชา: ' + (err?.message || ''));
+      throw err;
+    } finally {
+      inFlightWritesRef.current.delete(lockKey);
     }
   };
 
-  const handleDeleteSubject = (id: string) => {
-    setSubjects((prev) => prev.filter((s) => s.id !== id));
-    deleteSubjectFromFirestore(id).catch(console.error);
-    showToast('ลบรายวิชาออกจากระบบเรียบร้อย');
+  const handleDeleteSubject = async (id: string) => {
+    const lockKey = `delete-subject:${id}`;
+    if (inFlightWritesRef.current.has(lockKey)) return;
+    inFlightWritesRef.current.add(lockKey);
+
+    try {
+      await deleteSubjectFromFirestore(id);
+      setSubjects((prev) => prev.filter((s) => s.id !== id));
+      showToast('ลบรายวิชาออกจากระบบเรียบร้อย');
+    } catch (err: any) {
+      console.error('Failed to delete subject:', err);
+      showToast('เกิดข้อผิดพลาดในการลบรายวิชา: ' + (err?.message || ''));
+      throw err;
+    } finally {
+      inFlightWritesRef.current.delete(lockKey);
+    }
   };
 
-  // Teacher Handlers: Students (Update state directly — zero re-fetch)
-  const handleSaveStudent = (data: {
+  // Teacher Handlers: Students (Await write + lock duplicates + update state directly — zero re-fetch)
+  const handleSaveStudent = async (data: {
     id: string;
     originalId?: string;
     name: string;
@@ -577,49 +689,87 @@ export default function App() {
     number: number;
   }) => {
     const cleanId = normalizeStudentId(data.id);
-    if (data.originalId) {
-      const cleanOrigId = normalizeStudentId(data.originalId);
-      const updated: Student = {
-        id: cleanId,
-        name: data.name,
-        grade: data.grade,
-        room: data.room,
-        number: data.number,
-      };
-      setStudents((prev) => prev.map((s) => (s.id === cleanOrigId ? updated : s)));
-      if (cleanOrigId !== cleanId) {
-        deleteStudentFromFirestore(cleanOrigId).catch(console.error);
+    const lockKey = data.originalId
+      ? `save-student:${normalizeStudentId(data.originalId)}`
+      : `save-student:${cleanId}`;
+    if (inFlightWritesRef.current.has(lockKey)) return;
+    inFlightWritesRef.current.add(lockKey);
+
+    try {
+      if (data.originalId) {
+        const cleanOrigId = normalizeStudentId(data.originalId);
+        const updated: Student = {
+          id: cleanId,
+          name: data.name,
+          grade: data.grade,
+          room: data.room,
+          number: data.number,
+        };
+        await saveStudentToFirestore(updated);
+        if (cleanOrigId !== cleanId) {
+          await deleteStudentFromFirestore(cleanOrigId);
+        }
+        setStudents((prev) => prev.map((s) => (s.id === cleanOrigId ? updated : s)));
+        if (activeStudent?.id === cleanOrigId) {
+          setActiveStudent(updated);
+        }
+        showToast('แก้ไขข้อมูลนักเรียนเรียบร้อย');
+      } else {
+        const newStd: Student = {
+          id: cleanId,
+          name: data.name,
+          grade: data.grade,
+          room: data.room,
+          number: data.number,
+        };
+        await saveStudentToFirestore(newStd);
+        setStudents((prev) => {
+          const exists = prev.some((s) => s.id === cleanId);
+          return exists ? prev.map((s) => (s.id === cleanId ? newStd : s)) : [...prev, newStd];
+        });
+        if (hasLoadedDashboardRef.current && !students.some((s) => s.id === cleanId)) {
+          setDashboardCounts((c) => ({ ...c, totalStudents: c.totalStudents + 1 }));
+        }
+        showToast('เพิ่มนักเรียนใหม่เรียบร้อย');
       }
-      saveStudentToFirestore(updated).catch(console.error);
-      if (activeStudent?.id === cleanOrigId) {
-        setActiveStudent(updated);
-      }
-      showToast('แก้ไขข้อมูลนักเรียนเรียบร้อย');
-    } else {
-      const newStd: Student = {
-        id: cleanId,
-        name: data.name,
-        grade: data.grade,
-        room: data.room,
-        number: data.number,
-      };
-      setStudents((prev) => [...prev, newStd]);
-      saveStudentToFirestore(newStd).catch(console.error);
-      showToast('เพิ่มนักเรียนใหม่เรียบร้อย');
+    } catch (err: any) {
+      console.error('Failed to save student:', err);
+      showToast('เกิดข้อผิดพลาดในการบันทึกข้อมูลนักเรียน: ' + (err?.message || ''));
+      throw err;
+    } finally {
+      inFlightWritesRef.current.delete(lockKey);
     }
   };
 
-  const handleDeleteStudent = (id: string) => {
+  const handleDeleteStudent = async (id: string) => {
     const cleanId = normalizeStudentId(id);
-    setStudents((prev) => prev.filter((s) => s.id !== cleanId));
-    setPendingSubmissions((prev) => prev.filter((s) => s.studentId !== cleanId));
-    deleteStudentFromFirestore(cleanId).catch(console.error);
-    if (activeStudent?.id === cleanId) {
-      setActiveStudent(null);
-      setStudentAssignments([]);
-      setStudentSubmissions([]);
+    const lockKey = `delete-student:${cleanId}`;
+    if (inFlightWritesRef.current.has(lockKey)) return;
+    inFlightWritesRef.current.add(lockKey);
+
+    try {
+      await deleteStudentFromFirestore(cleanId);
+      setStudents((prev) => prev.filter((s) => s.id !== cleanId));
+      setPendingSubmissions((prev) => prev.filter((s) => s.studentId !== cleanId));
+      if (hasLoadedDashboardRef.current) {
+        setDashboardCounts((c) => ({
+          ...c,
+          totalStudents: Math.max(0, c.totalStudents - 1),
+        }));
+      }
+      if (activeStudent?.id === cleanId) {
+        setActiveStudent(null);
+        setStudentAssignments([]);
+        setStudentSubmissions([]);
+      }
+      showToast('ลบข้อมูลนักเรียนออกจากระบบเรียบร้อย');
+    } catch (err: any) {
+      console.error('Failed to delete student:', err);
+      showToast('เกิดข้อผิดพลาดในการลบข้อมูลนักเรียน: ' + (err?.message || ''));
+      throw err;
+    } finally {
+      inFlightWritesRef.current.delete(lockKey);
     }
-    showToast('ลบข้อมูลนักเรียนออกจากระบบเรียบร้อย');
   };
 
   // Teacher Handlers: Single submission gradeAndDelete -> remove from pending state immediately
@@ -629,6 +779,10 @@ export default function App() {
     score: number,
     submissionId: string
   ) => {
+    const lockKey = `grade:${docId}`;
+    if (inFlightWritesRef.current.has(lockKey)) return;
+    inFlightWritesRef.current.add(lockKey);
+
     try {
       await gradeAndDelete(docId, filePath, score);
       setPendingSubmissions((prev) =>
@@ -641,6 +795,12 @@ export default function App() {
             : sub
         )
       );
+      if (hasLoadedDashboardRef.current) {
+        setDashboardCounts((c) => ({
+          ...c,
+          totalPending: Math.max(0, c.totalPending - 1),
+        }));
+      }
       showToast(
         `ตรวจงาน & ลบไฟล์ใน Storage คืนโควต้าสำเร็จ (ให้ ${score} คะแนน)`
       );
@@ -648,48 +808,76 @@ export default function App() {
       console.error('Error during gradeAndDelete:', err);
       showToast('เกิดข้อผิดพลาดใน gradeAndDelete: ' + (err?.message || ''));
       throw err;
+    } finally {
+      inFlightWritesRef.current.delete(lockKey);
     }
   };
 
   // Teacher Handlers: Batch Grading -> remove all graded items from pending state immediately
   const handleSaveGrades = async (updates: Array<{ submissionId: string; score: number }>) => {
-    const gradedIds = new Set(updates.map((u) => u.submissionId));
+    const lockKey = 'grade:batch';
+    if (inFlightWritesRef.current.has(lockKey)) return;
+    inFlightWritesRef.current.add(lockKey);
 
-    await Promise.all(
-      updates.map(async (u) => {
-        const sub = pendingSubmissions.find((s) => s.id === u.submissionId);
-        if (sub) {
-          await gradeAndDelete(sub.firebaseDocId || sub.id, sub.filePath || '', u.score).catch(
-            (err) => console.warn('Batch gradeAndDelete notice:', err)
-          );
-        }
-      })
-    );
+    try {
+      const gradedIds = new Set(updates.map((u) => u.submissionId));
 
-    // Immediately remove graded items from pending submissions state
-    setPendingSubmissions((prev) => prev.filter((sub) => !gradedIds.has(sub.id)));
-    setReportSubmissions((prev) =>
-      prev.map((sub) => {
-        const match = updates.find((u) => u.submissionId === sub.id);
-        return match
-          ? {
-              ...sub,
-              score: match.score,
-              graded: true,
-              storageDeleted: sub.filePath ? true : sub.storageDeleted,
-              fileUrl: sub.filePath ? undefined : sub.fileUrl,
-            }
-          : sub;
-      })
-    );
-    showToast('บันทึกคะแนนและนำรายการที่ตรวจแล้วออกจากรายการรอตรวจเรียบร้อย');
+      await Promise.all(
+        updates.map(async (u) => {
+          const sub = pendingSubmissions.find((s) => s.id === u.submissionId);
+          if (sub) {
+            await gradeAndDelete(sub.firebaseDocId || sub.id, sub.filePath || '', u.score).catch(
+              (err) => console.warn('Batch gradeAndDelete notice:', err)
+            );
+          }
+        })
+      );
+
+      // Immediately remove graded items from pending submissions state
+      setPendingSubmissions((prev) => prev.filter((sub) => !gradedIds.has(sub.id)));
+      setReportSubmissions((prev) =>
+        prev.map((sub) => {
+          const match = updates.find((u) => u.submissionId === sub.id);
+          return match
+            ? {
+                ...sub,
+                score: match.score,
+                graded: true,
+                storageDeleted: sub.filePath ? true : sub.storageDeleted,
+                fileUrl: sub.filePath ? undefined : sub.fileUrl,
+              }
+            : sub;
+        })
+      );
+      if (hasLoadedDashboardRef.current) {
+        setDashboardCounts((c) => ({
+          ...c,
+          totalPending: Math.max(0, c.totalPending - updates.length),
+        }));
+      }
+      showToast('บันทึกคะแนนและนำรายการที่ตรวจแล้วออกจากรายการรอตรวจเรียบร้อย');
+    } finally {
+      inFlightWritesRef.current.delete(lockKey);
+    }
   };
 
-  // Teacher Handlers: Settings
-  const handleSaveSettings = (newSettings: AppSettings) => {
-    setSettings(newSettings);
-    saveSettingsToFirestore(newSettings).catch(console.error);
-    showToast('บันทึกการตั้งค่าระบบเรียบร้อย');
+  // Teacher Handlers: Settings (Await write + lock duplicates)
+  const handleSaveSettings = async (newSettings: AppSettings) => {
+    const lockKey = 'save-settings';
+    if (inFlightWritesRef.current.has(lockKey)) return;
+    inFlightWritesRef.current.add(lockKey);
+
+    try {
+      await saveSettingsToFirestore(newSettings);
+      setSettings(newSettings);
+      showToast('บันทึกการตั้งค่าระบบเรียบร้อย');
+    } catch (err: any) {
+      console.error('Failed to save settings:', err);
+      showToast('เกิดข้อผิดพลาดในการบันทึกการตั้งค่า: ' + (err?.message || ''));
+      throw err;
+    } finally {
+      inFlightWritesRef.current.delete(lockKey);
+    }
   };
 
   return (
@@ -738,9 +926,13 @@ export default function App() {
             assignments={assignments}
             pendingSubmissions={pendingSubmissions}
             reportSubmissions={reportSubmissions}
+            dashboardCounts={dashboardCounts}
+            recentAssignments={recentAssignments}
+            isLoadingDashboard={isLoadingDashboard}
             isLoadingPending={isLoadingPending}
             hasMorePending={hasMorePending}
             isLoadingReports={isLoadingReports}
+            onLoadDashboardData={handleLoadDashboardData}
             onLoadTeacherBaseData={handleLoadTeacherBaseData}
             onLoadPendingSubmissions={handleLoadPendingSubmissions}
             onLoadReportSubmissions={handleLoadReportSubmissions}

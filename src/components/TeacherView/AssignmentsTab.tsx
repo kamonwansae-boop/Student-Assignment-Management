@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { PlusCircle, Edit, Trash2, Calendar, Star, Paperclip, ExternalLink } from 'lucide-react';
 import { Assignment, Subject } from '../../types';
 import { formatThaiDateTime } from '../../utils/assignmentLogic';
@@ -8,7 +8,7 @@ interface AssignmentsTabProps {
   subjects: Subject[];
   onOpenNewAssignment: () => void;
   onEditAssignment: (assignment: Assignment) => void;
-  onDeleteAssignment: (id: string) => void;
+  onDeleteAssignment: (id: string) => Promise<void>;
 }
 
 export const AssignmentsTab: React.FC<AssignmentsTabProps> = ({
@@ -18,6 +18,20 @@ export const AssignmentsTab: React.FC<AssignmentsTabProps> = ({
   onEditAssignment,
   onDeleteAssignment,
 }) => {
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  const handleDelete = async (assign: Assignment) => {
+    if (deletingId) return;
+    if (!confirm(`ยืนยันการลบงาน "${assign.title}" หรือไม่?`)) return;
+    setDeletingId(assign.id);
+    try {
+      await onDeleteAssignment(assign.id);
+    } catch {
+      // Error toast already displayed by App.tsx
+    } finally {
+      setDeletingId(null);
+    }
+  };
   return (
     <div className="glass-card rounded-2xl p-5 shadow-lg space-y-4">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-200 pb-3">
@@ -70,12 +84,9 @@ export const AssignmentsTab: React.FC<AssignmentsTabProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={() => {
-                          if (confirm(`ยืนยันการลบงาน "${assign.title}" หรือไม่?`)) {
-                            onDeleteAssignment(assign.id);
-                          }
-                        }}
-                        className="text-rose-600 hover:text-rose-800 hover:bg-rose-50 p-1.5 rounded-lg transition"
+                        disabled={deletingId === assign.id}
+                        onClick={() => handleDelete(assign)}
+                        className="text-rose-600 hover:text-rose-800 hover:bg-rose-50 disabled:opacity-50 disabled:cursor-not-allowed p-1.5 rounded-lg transition"
                         title="ลบงานนี้"
                       >
                         <Trash2 className="w-4 h-4" />

@@ -12,7 +12,7 @@ interface SubjectModalProps {
     name: string;
     grade: string;
     room: string;
-  }) => void;
+  }) => Promise<void>;
 }
 
 export const SubjectModal: React.FC<SubjectModalProps> = ({
@@ -27,6 +27,7 @@ export const SubjectModal: React.FC<SubjectModalProps> = ({
   const [room, setRoom] = useState('ALL');
   const [customRoom, setCustomRoom] = useState('');
   const [isCustomRoom, setIsCustomRoom] = useState(false);
+  const [isLoading, setIsLoading] = useState(false);
 
   useEffect(() => {
     if (isOpen) {
@@ -68,23 +69,30 @@ export const SubjectModal: React.FC<SubjectModalProps> = ({
     }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!code.trim() || !name.trim()) return;
+    if (isLoading || !code.trim() || !name.trim()) return;
 
     let finalRoom = room;
     if (isCustomRoom) {
       finalRoom = customRoom.trim() || 'ALL';
     }
 
-    onSave({
-      id: subjectToEdit?.id,
-      code: code.trim(),
-      name: name.trim(),
-      grade,
-      room: finalRoom,
-    });
-    onClose();
+    setIsLoading(true);
+    try {
+      await onSave({
+        id: subjectToEdit?.id,
+        code: code.trim(),
+        name: name.trim(),
+        grade,
+        room: finalRoom,
+      });
+      onClose();
+    } catch {
+      // Keep modal open on error so teacher can retry
+    } finally {
+      setIsLoading(false);
+    }
   };
 
   const currentRoomLabel =
@@ -98,8 +106,10 @@ export const SubjectModal: React.FC<SubjectModalProps> = ({
     <div className="fixed inset-0 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4 z-50">
       <div className="glass-card rounded-2xl max-w-md w-full p-6 shadow-2xl relative space-y-4 border border-slate-100 animate-in fade-in zoom-in-95 duration-150">
         <button
+          type="button"
+          disabled={isLoading}
           onClick={onClose}
-          className="absolute top-4 right-4 text-slate-400 hover:text-slate-600 transition"
+          className="absolute top-4 right-4 text-slate-400 hover:text-slate-600 disabled:opacity-50 transition"
           aria-label="Close"
         >
           <X className="w-5 h-5" />
@@ -211,10 +221,11 @@ export const SubjectModal: React.FC<SubjectModalProps> = ({
           <div className="pt-2">
             <button
               type="submit"
-              className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl shadow-lg transition flex items-center justify-center gap-2 text-sm"
+              disabled={isLoading}
+              className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 disabled:cursor-not-allowed text-white font-bold rounded-xl shadow-lg transition flex items-center justify-center gap-2 text-sm"
             >
               <Save className="w-4 h-4" />
-              <span>บันทึกข้อมูลวิชา</span>
+              <span>{isLoading ? 'กำลังบันทึกข้อมูล...' : 'บันทึกข้อมูลวิชา'}</span>
             </button>
           </div>
         </form>

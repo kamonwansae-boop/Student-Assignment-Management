@@ -6,7 +6,7 @@ interface SubjectsTabProps {
   subjects: Subject[];
   onOpenNewSubject: () => void;
   onEditSubject: (subject: Subject) => void;
-  onDeleteSubject: (id: string) => void;
+  onDeleteSubject: (id: string) => Promise<void>;
 }
 
 export const SubjectsTab: React.FC<SubjectsTabProps> = ({
@@ -17,6 +17,20 @@ export const SubjectsTab: React.FC<SubjectsTabProps> = ({
 }) => {
   const [gradeFilter, setGradeFilter] = useState('ALL');
   const [roomFilter, setRoomFilter] = useState('ALL');
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  const handleDelete = async (s: Subject) => {
+    if (deletingId) return;
+    if (!confirm(`ยืนยันการลบวิชา "${s.name}" หรือไม่?`)) return;
+    setDeletingId(s.id);
+    try {
+      await onDeleteSubject(s.id);
+    } catch {
+      // Error toast already displayed by App.tsx
+    } finally {
+      setDeletingId(null);
+    }
+  };
 
   // Filter purely in-memory from loaded subjects state (zero Firestore queries)
   const filteredSubjects = subjects.filter((s) => {
@@ -144,15 +158,12 @@ export const SubjectsTab: React.FC<SubjectsTabProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={() => {
-                          if (confirm(`ยืนยันการลบวิชา "${s.name}" หรือไม่?`)) {
-                            onDeleteSubject(s.id);
-                          }
-                        }}
-                        className="text-xs text-rose-600 hover:text-rose-800 font-bold inline-flex items-center gap-1 p-1"
+                        disabled={deletingId === s.id}
+                        onClick={() => handleDelete(s)}
+                        className="text-xs text-rose-600 hover:text-rose-800 disabled:opacity-50 disabled:cursor-not-allowed font-bold inline-flex items-center gap-1 p-1"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
-                        <span>ลบ</span>
+                        <span>{deletingId === s.id ? 'กำลังลบ...' : 'ลบ'}</span>
                       </button>
                     </td>
                   </tr>

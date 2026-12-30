@@ -11,7 +11,7 @@ import {
   Settings,
 } from 'lucide-react';
 import { AppSettings, Assignment, Student, Subject, Submission, TeacherMenu } from '../../types';
-import { DashboardTab } from './DashboardTab';
+import { DashboardCounts, DashboardTab } from './DashboardTab';
 import { AssignmentsTab } from './AssignmentsTab';
 import { AssignmentModal } from './AssignmentModal';
 import { GradingTab } from './GradingTab';
@@ -31,9 +31,13 @@ interface TeacherViewProps {
   assignments: Assignment[];
   pendingSubmissions: Submission[];
   reportSubmissions: Submission[];
+  dashboardCounts: DashboardCounts;
+  recentAssignments: Assignment[];
+  isLoadingDashboard: boolean;
   isLoadingPending: boolean;
   hasMorePending: boolean;
   isLoadingReports: boolean;
+  onLoadDashboardData: () => Promise<void> | void;
   onLoadTeacherBaseData: () => Promise<void> | void;
   onLoadPendingSubmissions: (reset?: boolean) => Promise<void> | void;
   onLoadReportSubmissions: () => Promise<void> | void;
@@ -45,10 +49,16 @@ interface TeacherViewProps {
     maxScore: number;
     materialUrl?: string;
     dueDate: string;
-  }) => void;
-  onDeleteAssignment: (id: string) => void;
-  onSaveSubject: (data: { id?: string; code: string; name: string; grade: string; room: string }) => void;
-  onDeleteSubject: (id: string) => void;
+  }) => Promise<void>;
+  onDeleteAssignment: (id: string) => Promise<void>;
+  onSaveSubject: (data: {
+    id?: string;
+    code: string;
+    name: string;
+    grade: string;
+    room: string;
+  }) => Promise<void>;
+  onDeleteSubject: (id: string) => Promise<void>;
   onSaveStudent: (data: {
     id: string;
     originalId?: string;
@@ -56,8 +66,8 @@ interface TeacherViewProps {
     grade: string;
     room: string;
     number: number;
-  }) => void;
-  onDeleteStudent: (id: string) => void;
+  }) => Promise<void>;
+  onDeleteStudent: (id: string) => Promise<void>;
   onSaveGrades: (updates: Array<{ submissionId: string; score: number }>) => Promise<void> | void;
   onGradeAndDelete: (
     docId: string,
@@ -65,7 +75,7 @@ interface TeacherViewProps {
     score: number,
     submissionId: string
   ) => Promise<void>;
-  onSaveSettings: (newSettings: AppSettings) => void;
+  onSaveSettings: (newSettings: AppSettings) => Promise<void>;
   onPreviewImage: (url: string) => void;
 }
 
@@ -76,9 +86,13 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   assignments,
   pendingSubmissions,
   reportSubmissions,
+  dashboardCounts,
+  recentAssignments,
+  isLoadingDashboard,
   isLoadingPending,
   hasMorePending,
   isLoadingReports,
+  onLoadDashboardData,
   onLoadTeacherBaseData,
   onLoadPendingSubmissions,
   onLoadReportSubmissions,
@@ -245,8 +259,11 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
       {/* Teacher Content Tabs */}
       {currentMenu === 'dashboard' && (
         <DashboardTab
-          assignments={assignments}
+          counts={dashboardCounts}
+          recentAssignments={recentAssignments}
+          isLoading={isLoadingDashboard}
           subjects={subjects}
+          onLoadDashboardData={onLoadDashboardData}
           onOpenNewAssignment={() => {
             setAssignmentToEdit(null);
             setIsAssignmentModalOpen(true);

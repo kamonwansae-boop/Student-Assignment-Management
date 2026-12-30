@@ -14,7 +14,7 @@ interface AssignmentModalProps {
     maxScore: number;
     materialUrl?: string;
     dueDate: string;
-  }) => void;
+  }) => Promise<void>;
 }
 
 export const AssignmentModal: React.FC<AssignmentModalProps> = ({
@@ -29,6 +29,7 @@ export const AssignmentModal: React.FC<AssignmentModalProps> = ({
   const [maxScore, setMaxScore] = useState(10);
   const [materialUrl, setMaterialUrl] = useState('');
   const [dueDate, setDueDate] = useState('');
+  const [isLoading, setIsLoading] = useState(false);
 
   useEffect(() => {
     if (isOpen) {
@@ -56,27 +57,36 @@ export const AssignmentModal: React.FC<AssignmentModalProps> = ({
 
   if (!isOpen) return null;
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!title.trim() || !subjectId || !dueDate) return;
+    if (isLoading || !title.trim() || !subjectId || !dueDate) return;
 
-    onSave({
-      id: assignmentToEdit?.id,
-      title: title.trim(),
-      subjectId,
-      maxScore: Number(maxScore) || 10,
-      materialUrl: materialUrl.trim(),
-      dueDate,
-    });
-    onClose();
+    setIsLoading(true);
+    try {
+      await onSave({
+        id: assignmentToEdit?.id,
+        title: title.trim(),
+        subjectId,
+        maxScore: Number(maxScore) || 10,
+        materialUrl: materialUrl.trim(),
+        dueDate,
+      });
+      onClose();
+    } catch {
+      // Keep modal open on error so teacher can retry
+    } finally {
+      setIsLoading(false);
+    }
   };
 
   return (
     <div className="fixed inset-0 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4 z-50">
       <div className="glass-card rounded-2xl max-w-lg w-full p-6 shadow-2xl relative space-y-4 border border-slate-100 animate-in fade-in zoom-in-95 duration-150">
         <button
+          type="button"
+          disabled={isLoading}
           onClick={onClose}
-          className="absolute top-4 right-4 text-slate-400 hover:text-slate-600 transition"
+          className="absolute top-4 right-4 text-slate-400 hover:text-slate-600 disabled:opacity-50 transition"
           aria-label="Close"
         >
           <X className="w-5 h-5" />
@@ -172,10 +182,11 @@ export const AssignmentModal: React.FC<AssignmentModalProps> = ({
           <div className="pt-3">
             <button
               type="submit"
-              className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl shadow-lg transition flex items-center justify-center gap-2 text-sm"
+              disabled={isLoading}
+              className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 disabled:cursor-not-allowed text-white font-bold rounded-xl shadow-lg transition flex items-center justify-center gap-2 text-sm"
             >
               <Save className="w-4 h-4" />
-              <span>บันทึกข้อมูลงาน</span>
+              <span>{isLoading ? 'กำลังบันทึกข้อมูล...' : 'บันทึกข้อมูลงาน'}</span>
             </button>
           </div>
         </form>

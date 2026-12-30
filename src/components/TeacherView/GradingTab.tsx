@@ -84,6 +84,7 @@ export const GradingTab: React.FC<GradingTabProps> = ({
   };
 
   const handleSingleGradeAndDelete = async (sub: Submission) => {
+    if (actionLoadingId !== null || isBatchSaving) return;
     const assign = assignments.find((a) => a.id === sub.assignmentId);
     const maxScore = assign?.maxScore || 10;
     const inputVal = scoreInputs[sub.id];
@@ -113,7 +114,7 @@ export const GradingTab: React.FC<GradingTabProps> = ({
   };
 
   const handleSaveAll = async () => {
-    if (activeSubmissions.length === 0) return;
+    if (activeSubmissions.length === 0 || isBatchSaving || actionLoadingId !== null) return;
 
     const updates = activeSubmissions.map((sub) => {
       const assign = assignments.find((a) => a.id === sub.assignmentId);
@@ -362,9 +363,9 @@ export const GradingTab: React.FC<GradingTabProps> = ({
                     <td className="p-3.5 text-center">
                       <button
                         type="button"
-                        disabled={actionLoadingId === sub.id}
+                        disabled={actionLoadingId !== null || isBatchSaving}
                         onClick={() => handleSingleGradeAndDelete(sub)}
-                        className="px-2.5 py-1.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white rounded-lg text-xs font-bold shadow-sm transition inline-flex items-center gap-1 cursor-pointer"
+                        className="px-2.5 py-1.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-lg text-xs font-bold shadow-sm transition inline-flex items-center gap-1 cursor-pointer"
                         title="สั่ง deleteObject ลบไฟล์ออกจาก Firebase Storage ตาม filePath เพื่อคืนโควต้า 5GB และบันทึกคะแนน"
                       >
                         {actionLoadingId === sub.id ? (
@@ -412,9 +413,9 @@ export const GradingTab: React.FC<GradingTabProps> = ({
 
         <button
           type="button"
-          disabled={activeSubmissions.length === 0 || isBatchSaving}
+          disabled={activeSubmissions.length === 0 || isBatchSaving || actionLoadingId !== null}
           onClick={handleSaveAll}
-          className="px-6 py-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold text-sm rounded-xl shadow-lg transition flex items-center gap-2 self-end"
+          className="px-6 py-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold text-sm rounded-xl shadow-lg transition flex items-center gap-2 self-end"
         >
           <Save className="w-4 h-4" />
           <span>{isBatchSaving ? 'กำลังบันทึก...' : 'บันทึกคะแนนทั้งหมดลงระบบ'}</span>

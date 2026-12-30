@@ -30,13 +30,7 @@ import {
 import firebaseConfig from '../firebase-applet-config.json';
 import { handleFirestoreError } from './utils/firebaseErrors';
 import { AppSettings, Assignment, Student, Subject, Submission } from './types';
-import {
-  DEFAULT_SETTINGS,
-  INITIAL_ASSIGNMENTS,
-  INITIAL_STUDENTS,
-  INITIAL_SUBJECTS,
-  INITIAL_SUBMISSIONS,
-} from './utils/assignmentLogic';
+import { DEFAULT_SETTINGS } from './utils/assignmentLogic';
 
 // Initialize Firebase App
 export const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
@@ -397,95 +391,21 @@ export async function saveSubmissionRecordToFirestore(
  */
 
 /**
- * Checks settings/app_settings once (1 read). Only initializes/backfills if empty or schemaVersion < 2.
+ * Read-only single fetch for settings/app_settings (1 read, ZERO writes).
  */
-export async function ensureSchemaAndGetSettings(): Promise<AppSettings> {
+export async function fetchSettingsOnce(): Promise<AppSettings> {
   try {
     const settingsRef = doc(db, 'settings', 'app_settings');
     const settingsSnap = await getDoc(settingsRef);
-    const existingData = settingsSnap.exists() ? settingsSnap.data() : null;
-    const currentVersion = existingData?.schemaVersion || 0;
-
-    if (!existingData || currentVersion < 2) {
-      // Seed subjects if empty
-      const subjectsSnap = await getDocs(collection(db, 'subjects'));
-      const subjectMap = new Map<string, Subject>();
-      if (subjectsSnap.empty) {
-        for (const subj of INITIAL_SUBJECTS) {
-          await setDoc(doc(db, 'subjects', subj.id), subj);
-          subjectMap.set(subj.id, subj);
-        }
-      } else {
-        subjectsSnap.forEach((d) => {
-          const s = d.data() as Subject;
-          subjectMap.set(s.id, s);
-        });
-      }
-
-      // Seed students if empty
-      const studentsSnap = await getDocs(collection(db, 'students'));
-      if (studentsSnap.empty) {
-        for (const std of INITIAL_STUDENTS) {
-          await setDoc(doc(db, 'students', std.id), std);
-        }
-      }
-
-      // Seed or backfill assignments with targetClass, targetRoom & createdAt
-      const assignSnap = await getDocs(collection(db, 'assignments'));
-      if (assignSnap.empty) {
-        for (const asn of INITIAL_ASSIGNMENTS) {
-          await setDoc(doc(db, 'assignments', asn.id), {
-            ...asn,
-            createdAt: asn.createdAt || serverTimestamp(),
-          });
-        }
-      } else {
-        for (const d of assignSnap.docs) {
-          const asn = d.data() as Assignment;
-          const subj = subjectMap.get(asn.subjectId);
-          if (!asn.targetClass || !asn.createdAt) {
-            await setDoc(
-              doc(db, 'assignments', d.id),
-              {
-                targetClass: asn.targetClass || subj?.grade || 'ม.1',
-                targetRoom: asn.targetRoom || subj?.room || 'ALL',
-                createdAt: asn.createdAt || serverTimestamp(),
-              },
-              { merge: true }
-            );
-          }
-        }
-      }
-
-      // Seed initial submission if empty
-      const subSnap = await getDocs(query(collection(db, 'submissions'), limit(1)));
-      if (subSnap.empty) {
-        for (const s of INITIAL_SUBMISSIONS) {
-          await setDoc(doc(db, 'submissions', s.id), {
-            ...s,
-            title: 'ใบงานเรื่องเซลล์และโครงสร้างพืช',
-            studentName: 'นาย อัครพล มั่งคั่ง',
-            status: 'graded',
-            submittedAt: serverTimestamp(),
-          });
-        }
-      }
-
-      const mergedSettings: AppSettings & { schemaVersion: number } = {
-        ...DEFAULT_SETTINGS,
-        ...(existingData || {}),
-        schemaVersion: 2,
-      };
-      await setDoc(settingsRef, mergedSettings, { merge: true });
-      return mergedSettings;
+    if (!settingsSnap.exists()) {
+      return DEFAULT_SETTINGS;
     }
-
     return {
       ...DEFAULT_SETTINGS,
-      ...existingData,
-    } as AppSettings;
+      ...(settingsSnap.data() as Partial<AppSettings>),
+    };
   } catch (err) {
-    console.warn('ensureSchemaAndGetSettings notice:', err);
+    console.warn('fetchSettingsOnce notice:', err);
     return DEFAULT_SETTINGS;
   }
 }

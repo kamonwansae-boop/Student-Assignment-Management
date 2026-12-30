@@ -6,7 +6,7 @@ interface StudentsTabProps {
   students: Student[];
   onOpenNewStudent: () => void;
   onEditStudent: (student: Student) => void;
-  onDeleteStudent: (id: string) => void;
+  onDeleteStudent: (id: string) => Promise<void>;
   onGenerateQR: (student: Student) => void;
 }
 
@@ -19,6 +19,20 @@ export const StudentsTab: React.FC<StudentsTabProps> = ({
 }) => {
   const [gradeFilter, setGradeFilter] = useState('ALL');
   const [roomFilter, setRoomFilter] = useState('ALL');
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  const handleDelete = async (std: Student) => {
+    if (deletingId) return;
+    if (!confirm(`ยืนยันการลบนักเรียน "${std.name}" หรือไม่?`)) return;
+    setDeletingId(std.id);
+    try {
+      await onDeleteStudent(std.id);
+    } catch {
+      // Error toast already displayed by App.tsx
+    } finally {
+      setDeletingId(null);
+    }
+  };
 
   const filteredStudents = students.filter((std) => {
     if (gradeFilter !== 'ALL' && std.grade !== gradeFilter) return false;
@@ -138,15 +152,12 @@ export const StudentsTab: React.FC<StudentsTabProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => {
-                        if (confirm(`ยืนยันการลบนักเรียน "${std.name}" หรือไม่?`)) {
-                          onDeleteStudent(std.id);
-                        }
-                      }}
-                      className="text-xs text-rose-600 hover:text-rose-800 font-bold inline-flex items-center gap-1 p-1"
+                      disabled={deletingId === std.id}
+                      onClick={() => handleDelete(std)}
+                      className="text-xs text-rose-600 hover:text-rose-800 disabled:opacity-50 disabled:cursor-not-allowed font-bold inline-flex items-center gap-1 p-1"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
-                      <span>ลบ</span>
+                      <span>{deletingId === std.id ? 'กำลังลบ...' : 'ลบ'}</span>
                     </button>
                   </td>
                 </tr>
